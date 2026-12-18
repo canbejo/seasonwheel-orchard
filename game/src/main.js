@@ -1,114 +1,138 @@
-// SEASONWHEEL ORCHARD — Entry Point & Fixed-Timestep Loop.
+/**
+ * Browser entry point for Seasonwheel Orchard.
+ * Fixed 1/60 timestep loop, URL ?seed= and ?shot= support, localStorage best score.
+ */
 
-import { normalizeSeed } from './rng.js';
+import { parseSeed } from './rng.js';
 import {
-  createGameState,
-  stepState,
-  startGame,
-  playPlayerCard,
-  endPlayerTurn,
-  proceedFromHarvest,
-  chooseBoon,
+  createMatch,
+  drainEvents,
+  getMatchTotalScore,
+  serializeSnapshot,
+  stepAnimationState,
 } from './state.js';
-import { renderGame } from './render.js';
-import { CANVAS_W, CANVAS_H } from './hud.js';
-import { OrchardAudio } from './audio.js';
-import { attachInput } from './input.js';
-import { buildShotState } from './shot-presets.js';
+import { createAudioManager } from './audio.js';
+import { createInputController } from './input.js';
+import { renderFrame } from './render.js';
+import { createShotState } from './shot-presets.js';
 
+const BEST_SCORE_KEY = 'seasonwheel_orchard_best_v1';
 const FIXED_DT = 1 / 60;
 
-function parseUrlParams() {
-  const params = new URLSearchParams(window.location.search);
-  const seedRaw = params.get('seed');
-  const shot = params.get('shot');
-  return {
-    seed: normalizeSeed(seedRaw ?? 1),
-    shot: shot ? shot.trim().toLowerCase() : null,
-  };
+function loadBestScore() {
+  try {
+    const raw = window.localStorage.getItem(BEST_SCORE_KEY);
+    const val = Number(raw);
+    return Number.isFinite(val) && val > 0 ? Math.trunc(val) : 0;
+  } catch {
+    return 0;
+  }
 }
 
-function init() {
-  const canvas = document.getElementById('orchard-canvas');
-  if (!canvas) return;
+function saveBestScore(score) {
+  try {
+    const current = loadBestScore();
+    if (score > current) {
+      window.localStorage.setItem(BEST_SCORE_KEY, String(score));
+      return score;
+    }
+    return current;
+  } catch {
+    return score;
+  }
+}
 
-  canvas.width = CANVAS_W;
-  canvas.height = CANVAS_H;
+function boot() {
+  const canvas = document.getElementById('game-canvas');
+  if (!canvas) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  const { seed, shot } = parseUrlParams();
-  const audio = new OrchardAudio();
+  const params = new URLSearchParams(window.location.search);
+  const seed = parseSeed(params.get('seed'));
+  const shot = (params.get('shot') || '').trim().toLowerCase();
 
-  let currentSeed = seed;
-  let state = shot ? buildShotState(shot, currentSeed) : null;
-  const isShotMode = Boolean(state);
+  let state = shot ? createShotState(shot, seed) : createMatch(seed, { startPhase: 'START' });
 
-  if (!state) {
-    state = createGameState(currentSeed, { startImmediately: false });
-  }
-
-  const restartMatch = (newSeed = currentSeed) => {
-    currentSeed = normalizeSeed(newSeed);
-    const prevMuted = state.muted;
-    state = createGameState(currentSeed, { startImmediately: true });
-    state.muted = prevMuted;
-    audio.setMuted(prevMuted);
+  const audio = createAudioManager();
+  const ui = {
+    hoverHandIndex: null,
+    hoverBoonIndex: null,
+    showHelp: false,
+    muted: audio.isMuted(),
+    bestScore: loadBestScore(),
+    tooltip: null,
+    hitboxes: [],
   };
 
-  window.__SEASONWHEEL__ = {
-    getState: () => state,
-    isShotMode,
-    renderOnce: () => renderGame(ctx, state),
-    actions: {
-      start: () => startGame(state),
-      playCard: (idx) => playPlayerCard(state, idx),
-      endTurn: () => endPlayerTurn(state),
-      proceedHarvest: () => proceedFromHarvest(state),
-      chooseBoon: (idx) => chooseBoon(state, idx),
-      restart: (s) => restartMatch(s ?? currentSeed),
-    },
-  };
-
-  if (isShotMode) {
-    renderGame(ctx, state);
-    document.documentElement.dataset.shotReady = shot;
-    return;
+  if (state.phase === 'WIN' || state.phase === 'LOSS') {
+    ui.bestScore = saveBestScore(getMatchTotalScore(state));
   }
 
-  attachInput(canvas, () => state, {
-    audio,
-    onRestart: () => restartMatch(currentSeed),
-    onNewSeed: () => restartMatch(currentSeed + 1),
+  function flushEvents() {
+    const events = drainEvents(state);
+    audio.handleEvents(events);
+  }
+
+  function checkPersist() {
+    if (state.phase === 'WIN' || state.phase === 'LOSS') {
+      ui.bestScore = saveBestScore(getMatchTotalScore(state));
+    }
+  }
+
+  function restartSeed(newSeed) {
+    state = createMatch(newSeed, { startPhase: 'PLAY' });
+    ui.hoverHandIndex = null;
+    ui.hoverBoonIndex = null;
+    ui.tooltip = null;
+    ui.showHelp = false;
+    flushEvents();
+  }
+
+  function toggleMute() {
+    ui.muted = audio.toggleMute();
+  }
+
+  createInputController(canvas, () => state, ui, {
+    flushEvents,
+    checkPersist,
+    restartSeed,
+    toggleMute,
   });
 
-  let lastFrameMs = null;
-  let accumulator = 0;
+  // Expose read-only inspection API for automated verification
+  window.__SEASONWHEEL__ = {
+    getSnapshot: () => serializeSnapshot(state),
+    getSeed: () => state.seed,
+    getPhase: () => state.phase,
+    getBestScore: () => ui.bestScore,
+  };
 
-  const tick = (nowMs) => {
-    if (lastFrameMs === null) {
-      lastFrameMs = nowMs;
+  let lastTimestamp = null;
+  let accumulator = 0;
+  let elapsedSec = 0;
+
+  function frame(timestamp) {
+    if (lastTimestamp === null) {
+      lastTimestamp = timestamp;
     }
-    const rawDelta = Math.min(0.1, Math.max(0, (nowMs - lastFrameMs) / 1000));
-    lastFrameMs = nowMs;
-    accumulator += rawDelta;
+    const deltaSec = Math.min(0.1, Math.max(0, (timestamp - lastTimestamp) / 1000));
+    lastTimestamp = timestamp;
+    accumulator += deltaSec;
 
     while (accumulator >= FIXED_DT) {
-      stepState(state, FIXED_DT);
+      stepAnimationState(state, FIXED_DT);
+      elapsedSec += FIXED_DT;
       accumulator -= FIXED_DT;
     }
 
-    audio.flush(state.soundQueue);
-    renderGame(ctx, state);
-    window.requestAnimationFrame(tick);
-  };
+    renderFrame(ctx, state, ui, elapsedSec);
+    window.requestAnimationFrame(frame);
+  }
 
-  renderGame(ctx, state);
-  window.requestAnimationFrame(tick);
+  // Render an immediate initial frame synchronously before rAF ticks
+  renderFrame(ctx, state, ui, 0);
+  window.requestAnimationFrame(frame);
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
-} else {
-  init();
-}
+boot();

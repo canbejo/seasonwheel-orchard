@@ -1,842 +1,836 @@
-// SEASONWHEEL ORCHARD — Core Deterministic Game State Machine
+/**
+ * Pure deterministic game state & rules for Seasonwheel Orchard.
+ * Zero Math.random or Date.now usage.
+ */
 
-import { SeededRNG, normalizeSeed } from './rng.js';
 import {
-  CARD_CATALOG,
-  CARD_BY_ID,
-  COMBO_CATALOG,
-  BOON_CATALOG,
+  BOONS,
   BOON_BY_ID,
-  ORCHARD_ROUNDS,
+  CARDS,
+  COMBOS,
+  OPPOSITE_SUIT,
   SUITS,
-  SUIT_ORDER,
-  GAME_CONSTANTS,
-  suitDelta,
-  oppositeSuit,
-  evaluateCombos,
+  SUIT_INDEX,
 } from './card-catalog.js';
-import { planKeeperIntent } from './ai.js';
+import { createRng, parseSeed } from './rng.js';
+import { chooseKeeperIntent, computeKeeperIntentProjection } from './ai.js';
 
-const STORAGE_KEY = 'seasonwheel_orchard_best_v1';
+export const MAX_ROUNDS = 5;
+export const TARGET_APPLES = 3;
+export const ROW_SLOTS = 4;
+export const START_HAND_SIZE = 5;
+export const MAX_HAND_SIZE = 6;
+export const BASE_SAP = 3;
 
-export function instantiateCard(cardDef, uid, owner = 'player') {
+export function hasBoon(boons, boonId) {
+  return Array.isArray(boons) && boons.includes(boonId);
+}
+
+export function getBaseSapForSide(side) {
+  return BASE_SAP + (hasBoon(side.boons, 'rich_sapwood') ? 1 : 0);
+}
+
+export function getRepriceDelta(cardSuit, activeSeason, boons = []) {
+  if (cardSuit === activeSeason) {
+    return hasBoon(boons, 'sunlit_graft') ? 3 : 2;
+  }
+  if (cardSuit === OPPOSITE_SUIT[activeSeason]) {
+    return hasBoon(boons, 'frosthardy_bark') ? 0 : -1;
+  }
+  return 0;
+}
+
+export function getCardEffectiveValue(card, activeSeason, boons = []) {
+  const base = card.base;
+  const delta = getRepriceDelta(card.suit, activeSeason, boons);
+  const prunerBonus = hasBoon(boons, 'pruners_rhythm') && card.cost <= 1 ? 1 : 0;
+  const finalValue = Math.max(0, base + delta + prunerBonus);
   return {
-    uid,
-    id: cardDef.id,
-    name: cardDef.name,
-    suit: cardDef.suit,
-    cost: cardDef.cost,
-    baseValue: cardDef.baseValue,
-    effect: cardDef.effect,
-    art: cardDef.art,
-    flavor: cardDef.flavor,
-    owner,
-    effectiveBase: cardDef.baseValue,
-    seasonDelta: 0,
-    boonBonus: 0,
-    currentValue: cardDef.baseValue,
-    previousValue: cardDef.baseValue,
-    lastDeltaChange: 0,
-    repricePulse: 0,
-    isFirstInRound: false,
+    base,
+    delta,
+    prunerBonus,
+    finalValue,
   };
 }
 
-export function computeCardPricing(card, activeSeason, owner, boons = []) {
-  let effectiveBase = card.baseValue;
-  let boonBonus = 0;
+/**
+ * Evaluate all 12 named combos for one side (Player or Keeper).
+ * Honest status: 'achieved' | 'open' | 'impossible'.
+ * Season Turner uses side.seasonShifts strictly per side (not global).
+ */
+export function evaluateCombos(side, activeSeason, opponentRowFull = false) {
+  const row = side.row;
+  const len = row.length;
+  const rem = ROW_SLOTS - len;
 
-  if (owner === 'player') {
-    if (boons.includes('silver_shears') && card.cost <= 1) {
-      effectiveBase += 1;
-    }
-    if (boons.includes('golden_graft') && card.isFirstInRound) {
-      boonBonus += 2;
-    }
+  const suitCounts = { Bloom: 0, Sun: 0, Rain: 0, Frost: 0 };
+  let zeroCostCount = 0;
+  let sumCost = 0;
+  for (const card of row) {
+    suitCounts[card.suit]++;
+    if (card.cost === 0) zeroCostCount++;
+    sumCost += card.cost;
   }
 
-  const activeBonus =
-    owner === 'player' && boons.includes('deep_roots')
-      ? 3
-      : GAME_CONSTANTS.ACTIVE_SUIT_BONUS;
-  const oppositePenalty =
-    owner === 'player' && boons.includes('mulch_cloak')
-      ? 0
-      : GAME_CONSTANTS.OPPOSITE_SUIT_PENALTY;
+  const uniqueSuits = SUITS.filter((s) => suitCounts[s] > 0);
+  const maxSuitCount = Math.max(...SUITS.map((s) => suitCounts[s]));
+  const ownShifts = side.seasonShifts || 0;
 
-  const seasonDelta = suitDelta(card.suit, activeSeason, { activeBonus, oppositePenalty });
-  const currentValue = Math.max(0, effectiveBase + boonBonus + seasonDelta);
+  return COMBOS.map((combo) => {
+    let achieved = false;
+    let impossible = false;
+    let progressText = '';
 
-  return {
-    effectiveBase,
-    boonBonus,
-    seasonDelta,
-    currentValue,
-  };
-}
-
-export function repriceAllCards(state, triggerPulse = false) {
-  const applyList = (list, owner) => {
-    for (const card of list) {
-      const prev = card.currentValue;
-      const pricing = computeCardPricing(card, state.activeSeason, owner, state.boons);
-      card.previousValue = prev;
-      card.effectiveBase = pricing.effectiveBase;
-      card.boonBonus = pricing.boonBonus;
-      card.seasonDelta = pricing.seasonDelta;
-      card.currentValue = pricing.currentValue;
-      card.lastDeltaChange = pricing.currentValue - prev;
-      if (triggerPulse && card.lastDeltaChange !== 0) {
-        card.repricePulse = 1.0;
+    switch (combo.id) {
+      case 'full_cycle': {
+        achieved = len === ROW_SLOTS && uniqueSuits.length === 4;
+        impossible = !achieved && uniqueSuits.length + rem < 4;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'DUP SUIT' : `${uniqueSuits.length}/4`;
+        break;
       }
+      case 'pure_orchard': {
+        achieved = len === ROW_SLOTS && uniqueSuits.length === 1;
+        impossible = uniqueSuits.length > 1;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'MIXED' : `${maxSuitCount}/4`;
+        break;
+      }
+      case 'triple_bough': {
+        achieved = maxSuitCount >= 3;
+        impossible = !achieved && maxSuitCount + rem < 3;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'NO ROOM' : `${maxSuitCount}/3`;
+        break;
+      }
+      case 'twin_groves': {
+        const counts = uniqueSuits.map((s) => suitCounts[s]);
+        achieved = len === ROW_SLOTS && uniqueSuits.length === 2 && counts[0] === 2 && counts[1] === 2;
+        impossible = uniqueSuits.length > 2 || maxSuitCount > 2;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'BROKEN' : `${len}/4`;
+        break;
+      }
+      case 'equinox_flip': {
+        const hasOpposite =
+          (suitCounts.Bloom > 0 && suitCounts.Rain > 0) ||
+          (suitCounts.Sun > 0 && suitCounts.Frost > 0);
+        achieved = hasOpposite;
+        impossible = !achieved && rem === 0;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'NO PAIR' : '0/1';
+        break;
+      }
+      case 'zero_cost_bloom': {
+        achieved = zeroCostCount >= 2;
+        impossible = !achieved && zeroCostCount + rem < 2;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'NO ROOM' : `${zeroCostCount}/2`;
+        break;
+      }
+      case 'season_chorus': {
+        const activeCount = suitCounts[activeSeason] || 0;
+        achieved = activeCount >= 2;
+        // Impossible if no single suit can reach 2 cards, OR both rows are full at harvest and <2 match
+        const canAnySuitReach2 = maxSuitCount + rem >= 2;
+        const seasonLocked = rem === 0 && opponentRowFull;
+        impossible = !achieved && (!canAnySuitReach2 || seasonLocked);
+        progressText = achieved ? `+${combo.points}` : impossible ? 'LOCKED' : `${activeCount}/2`;
+        break;
+      }
+      case 'ascending_sap': {
+        // Costs are in 0..3 across 4 slots, so strictly ascending means slot i must have cost === i
+        let validPrefix = true;
+        for (let i = 0; i < len; i++) {
+          if (row[i].cost !== i) {
+            validPrefix = false;
+            break;
+          }
+        }
+        achieved = len === ROW_SLOTS && validPrefix;
+        impossible = !validPrefix;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'ORDER X' : `${len}/4`;
+        break;
+      }
+      case 'frugal_pruner': {
+        achieved = len === ROW_SLOTS && sumCost <= 3;
+        impossible = sumCost > 3;
+        progressText = achieved ? `+${combo.points}` : impossible ? `SAP ${sumCost}>3` : `${sumCost}/3`;
+        break;
+      }
+      case 'warm_canopy': {
+        const hasCold = suitCounts.Rain > 0 || suitCounts.Frost > 0;
+        const hasBothWarm = suitCounts.Bloom > 0 && suitCounts.Sun > 0;
+        achieved = len === ROW_SLOTS && !hasCold && hasBothWarm;
+        impossible = hasCold || (rem === 0 && !achieved);
+        progressText = achieved ? `+${combo.points}` : impossible ? 'COLD SUIT' : `${suitCounts.Bloom + suitCounts.Sun}/4`;
+        break;
+      }
+      case 'mist_and_rime': {
+        const hasWarm = suitCounts.Bloom > 0 || suitCounts.Sun > 0;
+        const hasBothCold = suitCounts.Rain > 0 && suitCounts.Frost > 0;
+        achieved = len === ROW_SLOTS && !hasWarm && hasBothCold;
+        impossible = hasWarm || (rem === 0 && !achieved);
+        progressText = achieved ? `+${combo.points}` : impossible ? 'WARM SUIT' : `${suitCounts.Rain + suitCounts.Frost}/4`;
+        break;
+      }
+      case 'season_turner': {
+        achieved = ownShifts >= 3;
+        impossible = !achieved && ownShifts + rem < 3;
+        progressText = achieved ? `+${combo.points}` : impossible ? 'NO ROOM' : `${ownShifts}/3`;
+        break;
+      }
+      default:
+        break;
     }
-  };
 
-  applyList(state.playerHand, 'player');
-  applyList(state.playerRow, 'player');
-  applyList(state.keeperRow, 'keeper');
-  applyList(state.keeperHand, 'keeper');
-
-  recomputeScores(state);
-}
-
-export function recomputeScores(state) {
-  let playerCardSum = 0;
-  for (const c of state.playerRow) playerCardSum += c.currentValue;
-
-  const playerComboEval = evaluateCombos(
-    state.playerRow,
-    state.activeSeason,
-    state.playerWheelHistory
-  );
-  state.playerCombos = playerComboEval.achieved;
-  let playerComboBonus = playerComboEval.totalBonus;
-
-  const ciderBonus = state.boons.includes('cider_press')
-    ? state.playerCombos.length
-    : 0;
-
-  const bearingsBonus = state.boons.includes('brass_bearings')
-    ? state.playerTurnedSuits.length
-    : 0;
-
-  const spyglassBonus = state.boons.includes('orchard_spyglass')
-    ? state.spyglassCounterBonus
-    : 0;
-
-  state.playerCardSum = playerCardSum;
-  state.playerComboBonus = playerComboBonus;
-  state.playerBoonBonus = ciderBonus + bearingsBonus + spyglassBonus;
-  state.playerScore = playerCardSum + playerComboBonus + state.playerBoonBonus;
-
-  let keeperCardSum = 0;
-  for (const c of state.keeperRow) keeperCardSum += c.currentValue;
-  const keeperComboEval = evaluateCombos(
-    state.keeperRow,
-    state.activeSeason,
-    state.keeperWheelHistory
-  );
-  state.keeperCombos = keeperComboEval.achieved;
-  state.keeperCardSum = keeperCardSum;
-  // Same rule for both sides: every achieved combo counts, no cap.
-  state.keeperComboBonus = keeperComboEval.totalBonus;
-
-  const rawKeeper = keeperCardSum + state.keeperComboBonus;
-  state.keeperScore = Math.max(0, rawKeeper - state.playerShield);
-  state.keeperRawScore = rawKeeper;
-
-  state.keeperIntent = planKeeperIntent(state);
-}
-
-export function loadBestRecord() {
-  try {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.bestScore === 'number') return parsed;
-  } catch {
-  }
-  return null;
-}
-
-export function saveBestRecord(record) {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const existing = loadBestRecord();
-    const merged = {
-      wins: (existing?.wins ?? 0) + (record.won ? 1 : 0),
-      matches: (existing?.matches ?? 0) + 1,
-      bestScore: Math.max(existing?.bestScore ?? 0, record.totalScore),
-      bestRoundScore: Math.max(existing?.bestRoundScore ?? 0, record.bestRoundScore),
-      mostCombos: Math.max(existing?.mostCombos ?? 0, record.uniqueCombos),
-      lastSeed: record.seed,
+    return {
+      ...combo,
+      achieved,
+      impossible,
+      status: achieved ? 'achieved' : impossible ? 'impossible' : 'open',
+      progressText,
     };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-    return merged;
-  } catch {
-    return null;
-  }
+  });
 }
 
-export function createGameState(seed = 1, options = {}) {
-  const normSeed = normalizeSeed(seed);
-  const rng = new SeededRNG(normSeed);
-  let nextUid = 1;
-
-  const buildDeck = (owner) => {
-    const cards = CARD_CATALOG.map((def) => instantiateCard(def, `${owner}_${nextUid++}`, owner));
-    return rng.shuffle(cards);
-  };
-
-  const state = {
-    seed: normSeed,
-    rng,
-    phase: options.startImmediately ? 'player_turn' : 'start',
-    roundIndex: 0,
-    roundInfo: ORCHARD_ROUNDS[0],
-    turnNumber: 1,
-
-    activeSeason: ORCHARD_ROUNDS[0].startingSeason,
-    previousSeason: ORCHARD_ROUNDS[0].startingSeason,
-    wheelAngle: SUITS[ORCHARD_ROUNDS[0].startingSeason].angle,
-    wheelTargetAngle: SUITS[ORCHARD_ROUNDS[0].startingSeason].angle,
-    wheelAngularVel: 0,
-    wheelSpinFlash: 0,
-    // Per-side wheel-turn histories: only suits that side actually played.
-    // The round's starting season counts for nobody (Season Turner fairness).
-    playerWheelHistory: [],
-    keeperWheelHistory: [],
-    playerTurnedSuits: [],
-    cardsPlayedThisTurn: 0,
-
-    playerApples: 0,
-    keeperApples: 0,
-    roundResults: [],
-    matchCombosAchieved: [],
-    totalPlayerMatchScore: 0,
-    totalKeeperMatchScore: 0,
-
-    sap: GAME_CONSTANTS.BASE_SAP_PER_TURN,
-    maxSap: GAME_CONSTANTS.BASE_SAP_PER_TURN,
-    playerDeck: buildDeck('p'),
-    playerDiscard: [],
-    playerHand: [],
-    playerRow: [],
-    playerShield: 0,
-    peekCharges: 0,
-    spyglassCounterBonus: 0,
-    boons: [],
-    boonChoices: [],
-
-    keeperDeck: buildDeck('k'),
-    keeperDiscard: [],
-    keeperHand: [],
-    keeperRow: [],
-    keeperIntent: null,
-
-    playerCardSum: 0,
-    playerComboBonus: 0,
-    playerBoonBonus: 0,
-    playerScore: 0,
-    playerCombos: [],
-    keeperCardSum: 0,
-    keeperComboBonus: 0,
-    keeperRawScore: 0,
-    keeperScore: 0,
-    keeperCombos: [],
-
-    simTime: 0,
-    phaseTimer: 0,
-    lastAction: null,
-    causalHighlightTimer: 0,
-    showCausalCallouts: false,
-    floatingBadges: [],
-    particles: [],
-    bannerText: '',
-    bannerTimer: 0,
-
-    hoveredHandIndex: -1,
-    hoveredBoonIndex: -1,
-    hoveredComboIndex: -1,
-    showHelpOverlay: false,
-    muted: false,
-    bestRecord: loadBestRecord(),
-
-    eventLog: [],
-    soundQueue: [],
-  };
-
-  setupRound(state, 0, true);
-  if (!options.startImmediately) {
-    state.phase = 'start';
+export function computeSideHarvestBreakdown(side, opponentWard, activeSeason, opponentRowFull = false) {
+  let cardSum = 0;
+  let baseSum = 0;
+  let deltaSum = 0;
+  for (const card of side.row) {
+    const info = getCardEffectiveValue(card, activeSeason, side.boons);
+    cardSum += info.finalValue;
+    baseSum += info.base;
+    deltaSum += info.delta + info.prunerBonus;
   }
-  return state;
-}
-
-function drawCards(deck, discard, hand, count, maxHand, rng) {
-  let drawn = 0;
-  for (let i = 0; i < count; i++) {
-    if (hand.length >= maxHand) break;
-    if (deck.length === 0) {
-      if (discard.length === 0) break;
-      const reshuffled = rng.shuffle(discard);
-      discard.length = 0;
-      for (const c of reshuffled) deck.push(c);
+  const combos = evaluateCombos(side, activeSeason, opponentRowFull);
+  let comboPoints = 0;
+  let achievedCount = 0;
+  for (const c of combos) {
+    if (c.achieved) {
+      comboPoints += c.points;
+      achievedCount++;
     }
-    const card = deck.pop();
+  }
+  const boonPoints = hasBoon(side.boons, 'harvest_tithe') ? achievedCount * 2 : 0;
+  const rawTotal = cardSum + comboPoints + boonPoints;
+  const wardBlocked = Math.max(0, opponentWard || 0);
+  const total = Math.max(0, rawTotal - wardBlocked);
+
+  return {
+    baseSum,
+    deltaSum,
+    cardSum,
+    comboPoints,
+    achievedCount,
+    boonPoints,
+    rawTotal,
+    wardBlocked,
+    total,
+    combos,
+  };
+}
+
+function drawCardsIntoSide(side, count, rng) {
+  const drawn = [];
+  for (let i = 0; i < count; i++) {
+    if (side.hand.length >= MAX_HAND_SIZE) break;
+    if (side.deck.length === 0) {
+      if (side.discard.length === 0) break;
+      side.deck = rng.shuffle(side.discard);
+      side.discard = [];
+    }
+    const card = side.deck.shift();
     if (card) {
-      card.isFirstInRound = false;
-      hand.push(card);
-      drawn += 1;
+      side.hand.push(card);
+      drawn.push(card);
     }
   }
   return drawn;
 }
 
-export function setupRound(state, index, isInitial = false) {
-  state.roundIndex = index;
-  state.roundInfo = ORCHARD_ROUNDS[index];
-  state.turnNumber = 1;
+function createSideState(rng) {
+  return {
+    deck: rng.shuffle(CARDS),
+    discard: [],
+    hand: [],
+    row: [],
+    ward: 0,
+    sap: BASE_SAP,
+    maxSap: BASE_SAP,
+    apples: 0,
+    seasonShifts: 0,
+    boons: [],
+    hasPlayedThisTurn: false,
+    usedEquinoxCompassThisRound: false,
+    forcedPassesThisRound: 0,
+    peekRevealedCount: 0,
+  };
+}
 
+export function createMatch(seedInput = 1, options = {}) {
+  const seed = parseSeed(seedInput);
+  const rng = createRng(seed);
+  const startPhase = options.startPhase === 'PLAY' ? 'PLAY' : 'START';
+
+  const playerRng = rng.fork(101);
+  const keeperRng = rng.fork(202);
+  const initialSeason = SUITS[rng.int(0, SUITS.length - 1)];
+
+  const state = {
+    seed,
+    rngState: rng.getState(),
+    _rng: rng,
+    _playerRng: playerRng,
+    _keeperRng: keeperRng,
+    phase: startPhase,
+    round: 1,
+    turnNumber: 1,
+    turnOwner: 'player',
+    activeSeason: initialSeason,
+    previousSeason: initialSeason,
+    wheelAngle: SUIT_INDEX[initialSeason] * (-Math.PI / 2),
+    wheelTargetAngle: SUIT_INDEX[initialSeason] * (-Math.PI / 2),
+    wheelAngularVel: 0,
+    lastCausalStep: 0, // 0=idle, 1=play, 2=turn, 3=reprice
+    causalTimer: 0,
+    repriceFlashTimer: 0,
+    forcedPasses: 0,
+    player: createSideState(playerRng),
+    keeper: {
+      ...createSideState(keeperRng),
+      intent: null,
+    },
+    roundHistory: [],
+    achievedCombosHistory: [],
+    boonChoices: [],
+    lastHarvest: null,
+    matchWinner: null,
+    feedbackMessage: 'Play a card (1-6 or click) to turn the Season Wheel.',
+    feedbackKind: 'info',
+    log: [],
+    events: [],
+  };
+
+  setupRound(state, true);
+  if (startPhase === 'START') {
+    state.phase = 'START';
+  }
+  return state;
+}
+
+function resetSideForRound(side, rng) {
+  // Move row + leftover hand into discard, then reshuffle entire 36-card catalog cleanly for fresh round variety
+  const allCards = [...side.deck, ...side.discard, ...side.hand, ...side.row];
+  side.deck = rng.shuffle(allCards.length === CARDS.length ? allCards : CARDS);
+  side.discard = [];
+  side.hand = [];
+  side.row = [];
+  side.ward = hasBoon(side.boons, 'thornward_hedge') ? 2 : 0;
+  side.maxSap = getBaseSapForSide(side);
+  side.sap = side.maxSap;
+  side.seasonShifts = 0;
+  side.hasPlayedThisTurn = false;
+  side.usedEquinoxCompassThisRound = false;
+  side.forcedPassesThisRound = 0;
+  side.peekRevealedCount = 0;
+  drawCardsIntoSide(side, START_HAND_SIZE, rng);
+}
+
+export function setupRound(state, isInitial = false) {
   if (!isInitial) {
-    while (state.playerRow.length > 0) state.playerDiscard.push(state.playerRow.pop());
-    while (state.playerHand.length > 0) state.playerDiscard.push(state.playerHand.pop());
-    while (state.keeperRow.length > 0) state.keeperDiscard.push(state.keeperRow.pop());
-    while (state.keeperHand.length > 0) state.keeperDiscard.push(state.keeperHand.pop());
+    state.previousSeason = state.activeSeason;
+    const nextSeason = SUITS[state._rng.int(0, SUITS.length - 1)];
+    state.activeSeason = nextSeason;
+    setWheelTargetToSuit(state, nextSeason);
   }
+  state.turnNumber = 1;
+  state.turnOwner = 'player';
+  state.lastCausalStep = 0;
+  state.causalTimer = 0;
+  state.repriceFlashTimer = 0;
+  state.lastHarvest = null;
+  state.boonChoices = [];
 
-  state.activeSeason = state.roundInfo.startingSeason;
-  state.previousSeason = state.activeSeason;
-  state.wheelAngle = SUITS[state.activeSeason].angle;
-  state.wheelTargetAngle = state.wheelAngle;
-  state.wheelAngularVel = 0;
-  state.playerWheelHistory = [];
-  state.keeperWheelHistory = [];
-  state.playerTurnedSuits = [];
-  state.cardsPlayedThisTurn = 0;
-  state.playerShield = 0;
-  state.peekCharges = state.boons.includes('orchard_spyglass') ? 99 : 0;
-  state.spyglassCounterBonus = 0;
-  state.lastAction = null;
-  state.causalHighlightTimer = 0;
-  state.showCausalCallouts = false;
+  resetSideForRound(state.player, state._playerRng);
+  resetSideForRound(state.keeper, state._keeperRng);
 
-  state.maxSap = state.boons.includes('rich_sapwood')
-    ? GAME_CONSTANTS.BASE_SAP_PER_TURN + 1
-    : GAME_CONSTANTS.BASE_SAP_PER_TURN;
-  state.sap = state.maxSap;
-
-  const startDraw =
-    GAME_CONSTANTS.START_HAND_SIZE + (state.boons.includes('wide_basket') ? 1 : 0);
-  drawCards(
-    state.playerDeck,
-    state.playerDiscard,
-    state.playerHand,
-    startDraw,
-    GAME_CONSTANTS.MAX_HAND_SIZE,
-    state.rng
-  );
-  drawCards(
-    state.keeperDeck,
-    state.keeperDiscard,
-    state.keeperHand,
-    GAME_CONSTANTS.START_HAND_SIZE,
-    GAME_CONSTANTS.START_HAND_SIZE,
-    state.rng
-  );
-
-  repriceAllCards(state, false);
-  state.phase = 'player_turn';
-  state.bannerText = `Round ${state.roundInfo.round}: ${state.roundInfo.name} — ${SUITS[state.activeSeason].name} Active (+2)`;
-  state.bannerTimer = 2.4;
-  state.eventLog.push(`ROUND_START:${state.roundInfo.round}:${state.activeSeason}`);
+  state.phase = 'PLAY';
+  refreshKeeperIntent(state);
+  pushLog(state, `Round ${state.round} begins — Season starts on ${state.activeSeason}.`);
+  state.feedbackMessage = `Round ${state.round}: Keeper plans ${state.keeper.intent?.card?.name || 'next card'}. Play a card!`;
+  state.feedbackKind = 'info';
 }
 
-export function turnSeasonWheel(state, targetSuit, actor) {
-  const fromSeason = state.activeSeason;
-  state.previousSeason = fromSeason;
-  state.activeSeason = targetSuit;
-
-  const targetAngle = SUITS[targetSuit].angle;
-  let diff = targetAngle - state.wheelTargetAngle;
-  while (diff <= -Math.PI) diff += Math.PI * 2;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  if (Math.abs(diff) < 0.01) {
-    state.wheelSpinFlash = 0.8;
-  } else {
-    state.wheelTargetAngle += diff;
-    state.wheelSpinFlash = 1.0;
+export function setWheelTargetToSuit(state, suit) {
+  const idx = SUIT_INDEX[suit];
+  // Top needle is at -PI/2 visually; rotating wheel by -idx * PI/2 brings quadrant idx to the top
+  const baseTarget = -idx * (Math.PI / 2);
+  let target = baseTarget;
+  while (target > state.wheelTargetAngle) target -= Math.PI * 2;
+  while (target <= state.wheelTargetAngle - Math.PI * 2) target += Math.PI * 2;
+  // Spin clockwise at least a quarter turn if changing to same angle shouldn't happen; if different, rotate smoothly
+  if (Math.abs(target - state.wheelTargetAngle) < 0.01) {
+    target = state.wheelTargetAngle;
   }
-
-  if (actor === 'player') state.playerWheelHistory.push(targetSuit);
-  else if (actor === 'keeper') state.keeperWheelHistory.push(targetSuit);
-  if (actor === 'player' && targetSuit !== fromSeason) {
-    if (!state.playerTurnedSuits.includes(targetSuit)) {
-      state.playerTurnedSuits.push(targetSuit);
-    }
-    if (
-      state.boons.includes('orchard_spyglass') &&
-      state.keeperIntent &&
-      state.keeperIntent.targetSeason === fromSeason
-    ) {
-      state.spyglassCounterBonus += 2;
-    }
-  }
-
-  repriceAllCards(state, true);
-
-  const allVisible = [...state.playerRow, ...state.keeperRow, ...state.playerHand];
-  let boostedCount = 0;
-  let cutCount = 0;
-  for (const c of allVisible) {
-    if (c.seasonDelta > 0) boostedCount += 1;
-    else if (c.seasonDelta < 0) cutCount += 1;
-  }
-
-  state.soundQueue.push(targetSuit !== fromSeason ? 'wheel_turn' : 'wheel_pulse');
-  if (boostedCount > 0) state.soundQueue.push('reprice_up');
-  else if (cutCount > 0) state.soundQueue.push('reprice_down');
-
-  return { fromSeason, toSeason: targetSuit, boostedCount, cutCount };
+  state.wheelTargetAngle = target;
 }
 
-export function canPlayHandCard(state, handIndex) {
-  if (state.phase !== 'player_turn') return false;
-  if (state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS) return false;
-  const card = state.playerHand[handIndex];
-  if (!card) return false;
-  return state.sap >= card.cost;
-}
-
-export function hasPlayableCard(state) {
-  if (state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS) return false;
-  return state.playerHand.some((c) => state.sap >= c.cost);
-}
-
-export function startGame(state) {
-  if (state.phase !== 'start') return false;
-  state.phase = 'player_turn';
-  state.soundQueue.push('card_play');
-  state.eventLog.push('GAME_START');
+export function startGameFromTitle(state) {
+  if (state.phase !== 'START') return false;
+  state.phase = 'PLAY';
+  state.feedbackMessage = `Round 1: Play a suit to turn the Season Wheel!`;
+  state.feedbackKind = 'info';
+  emitEvent(state, { type: 'start' });
   return true;
+}
+
+function pushLog(state, entry) {
+  state.log.unshift(entry);
+  if (state.log.length > 10) state.log.length = 10;
+}
+
+function emitEvent(state, ev) {
+  state.events.push(ev);
+  if (state.events.length > 24) state.events.shift();
+}
+
+export function drainEvents(state) {
+  const copy = state.events.slice();
+  state.events.length = 0;
+  return copy;
+}
+
+export function refreshKeeperIntent(state) {
+  if (state.keeper.row.length >= ROW_SLOTS) {
+    state.keeper.intent = null;
+    return null;
+  }
+  if (state.keeper.hand.length === 0) {
+    drawCardsIntoSide(state.keeper, 1, state._keeperRng);
+  }
+  const chosen = chooseKeeperIntent(state);
+  state.keeper.intent = chosen;
+  return chosen;
+}
+
+export function refreshKeeperProjectionOnly(state) {
+  if (!state.keeper.intent || !state.keeper.intent.card) return null;
+  state.keeper.intent = computeKeeperIntentProjection(state, state.keeper.intent.card);
+  return state.keeper.intent;
+}
+
+export function getPlayableHandIndices(state) {
+  if (state.phase !== 'PLAY' || state.turnOwner !== 'player') return [];
+  if (state.player.row.length >= ROW_SLOTS) return [];
+  const indices = [];
+  for (let i = 0; i < state.player.hand.length; i++) {
+    if (state.player.hand[i].cost <= state.player.sap) {
+      indices.push(i);
+    }
+  }
+  return indices;
+}
+
+export function canEndTurn(state) {
+  if (state.phase !== 'PLAY' || state.turnOwner !== 'player') {
+    return { allowed: false, reason: 'NOT_PLAY_PHASE', playableCount: 0, isForcedPass: false };
+  }
+  if (state.player.row.length >= ROW_SLOTS) {
+    return { allowed: true, reason: 'ROW_FULL', playableCount: 0, isForcedPass: false };
+  }
+  const playableCount = getPlayableHandIndices(state).length;
+  if (state.player.hasPlayedThisTurn) {
+    return { allowed: true, reason: 'PLAYED', playableCount, isForcedPass: false };
+  }
+  if (playableCount > 0) {
+    return { allowed: false, reason: 'MUST_PLAY', playableCount, isForcedPass: false };
+  }
+  return { allowed: true, reason: 'FORCED_PASS', playableCount: 0, isForcedPass: true };
 }
 
 export function playPlayerCard(state, handIndex) {
-  if (!canPlayHandCard(state, handIndex)) return false;
-
-  const [card] = state.playerHand.splice(handIndex, 1);
-  state.sap -= card.cost;
-  state.cardsPlayedThisTurn += 1;
-  if (state.playerRow.length === 0) {
-    card.isFirstInRound = true;
+  if (state.phase !== 'PLAY' || state.turnOwner !== 'player') {
+    return { ok: false, reason: 'NOT_PLAY_PHASE' };
+  }
+  if (state.player.row.length >= ROW_SLOTS) {
+    state.feedbackMessage = 'Your orchard row is full (4/4). End turn for Keeper.';
+    state.feedbackKind = 'warn';
+    emitEvent(state, { type: 'blocked' });
+    return { ok: false, reason: 'ROW_FULL' };
+  }
+  const card = state.player.hand[handIndex];
+  if (!card) {
+    return { ok: false, reason: 'INVALID_CARD' };
+  }
+  if (card.cost > state.player.sap) {
+    state.feedbackMessage = `${card.name} requires ${card.cost} Sap (you have ${state.player.sap}).`;
+    state.feedbackKind = 'warn';
+    emitEvent(state, { type: 'blocked' });
+    return { ok: false, reason: 'INSUFFICIENT_SAP' };
   }
 
-  const slotIndex = state.playerRow.length;
-  state.playerRow.push(card);
-  state.soundQueue.push('card_play');
+  state.player.hand.splice(handIndex, 1);
+  state.player.sap -= card.cost;
+  state.player.row.push(card);
+  state.player.hasPlayedThisTurn = true;
 
-  let effectNote = '';
-  if (card.effect === 'draw') {
-    const drawn = drawCards(
-      state.playerDeck,
-      state.playerDiscard,
-      state.playerHand,
-      1,
-      GAME_CONSTANTS.MAX_HAND_SIZE,
-      state.rng
-    );
-    if (drawn > 0) effectNote = ' · Drew +1 card';
-  } else if (card.effect === 'sap') {
-    state.sap += 1;
-    effectNote = ' · +1 Sap';
-  } else if (card.effect === 'shield') {
-    state.playerShield += 2;
-    effectNote = ' · Ward −2 to Keeper';
-  } else if (card.effect === 'peek') {
-    state.peekCharges += 2;
-    effectNote = ' · Keeper plan revealed';
+  const prevSeason = state.activeSeason;
+  const shifted = card.suit !== prevSeason;
+  if (shifted) {
+    state.previousSeason = prevSeason;
+    state.activeSeason = card.suit;
+    state.player.seasonShifts += 1;
+    setWheelTargetToSuit(state, card.suit);
+    if (hasBoon(state.player.boons, 'equinox_compass') && !state.player.usedEquinoxCompassThisRound) {
+      state.player.usedEquinoxCompassThisRound = true;
+      state.player.sap += 1;
+    }
   }
 
-  const wheelResult = turnSeasonWheel(state, card.suit, 'player');
-
-  state.lastAction = {
-    actor: 'player',
-    card,
-    slotIndex,
-    fromSeason: wheelResult.fromSeason,
-    toSeason: wheelResult.toSeason,
-    boostedCount: wheelResult.boostedCount,
-    cutCount: wheelResult.cutCount,
-  };
-  state.causalHighlightTimer = 3.2;
-  state.showCausalCallouts = true;
-
-  const oppName = SUITS[oppositeSuit(card.suit)].name;
-  state.bannerText = `Played ${card.name} → Wheel turns to ${SUITS[card.suit].name} (+2 ${SUITS[card.suit].name}, −1 ${oppName})${effectNote}`;
-  state.bannerTimer = 3.0;
-  state.eventLog.push(
-    `PLAYER_PLAY:${card.id}:${card.suit}:VAL=${card.currentValue}:P=${state.playerScore}:K=${state.keeperScore}`
-  );
-
-  if (
-    state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS &&
-    state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS
-  ) {
-    triggerHarvest(state);
-  } else if (
-    state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS ||
-    !hasPlayableCard(state)
-  ) {
-    queueKeeperTurn(state);
+  // Execute card's own real effect
+  let fxNote = '';
+  if (card.effect) {
+    if (card.effect.type === 'draw') {
+      const drawn = drawCardsIntoSide(state.player, card.effect.amount, state._playerRng);
+      fxNote = drawn.length > 0 ? ` (+${drawn.length} Card)` : ' (Hand full)';
+    } else if (card.effect.type === 'sap') {
+      state.player.sap += card.effect.amount;
+      fxNote = ` (+${card.effect.amount} Sap)`;
+    } else if (card.effect.type === 'ward') {
+      state.player.ward += card.effect.amount;
+      fxNote = ` (+${card.effect.amount} Ward)`;
+    } else if (card.effect.type === 'peek') {
+      state.player.peekRevealedCount = Math.min(2, state.player.peekRevealedCount + card.effect.amount);
+      fxNote = ` (Peek +${card.effect.amount} Keeper cards)`;
+    }
   }
 
-  return true;
+  // Update Keeper visible intent projection immediately (Ward & activeSeason may have changed!)
+  refreshKeeperProjectionOnly(state);
+
+  state.lastCausalStep = 3;
+  state.causalTimer = 3.5;
+  state.repriceFlashTimer = 1.4;
+
+  const msg = shifted
+    ? `Played ${card.name} -> Wheel turned ${prevSeason} to ${card.suit}! All cards repriced.${fxNote}`
+    : `Played ${card.name} (Season holds ${card.suit}).${fxNote}`;
+  state.feedbackMessage = msg;
+  state.feedbackKind = 'good';
+  pushLog(state, `You: ${card.name} [${card.suit}]${fxNote}`);
+
+  emitEvent(state, { type: 'play_card', suit: card.suit, shifted });
+  if (shifted) {
+    emitEvent(state, { type: 'wheel_turn', suit: card.suit });
+  }
+  emitEvent(state, { type: 'reprice', suit: state.activeSeason });
+
+  return { ok: true, card, shifted };
 }
 
-export function canEndPlayerTurn(state) {
-  if (state.phase !== 'player_turn') return false;
-  // Anti-pass rule: you must play at least 1 card per turn while any card
-  // is playable. Passing is only legal when nothing can be played at all
-  // (empty hand, nothing affordable, or a full row) so it can never
-  // soft-lock, and it can never be farmed for free Sap resets.
-  return state.cardsPlayedThisTurn > 0 || !hasPlayableCard(state);
+function executeKeeperTurn(state) {
+  if (state.keeper.row.length >= ROW_SLOTS) return { played: false };
+
+  let planned = state.keeper.intent?.card || null;
+  if (!planned) {
+    refreshKeeperIntent(state);
+    planned = state.keeper.intent?.card || null;
+  }
+  if (!planned) {
+    state.keeper.forcedPassesThisRound += 1;
+    state.forcedPasses += 1;
+    pushLog(state, 'Keeper forced pass (no card available).');
+    return { played: false, forcedPass: true };
+  }
+
+  const handIdx = state.keeper.hand.findIndex((c) => c.id === planned.id);
+  if (handIdx >= 0) {
+    state.keeper.hand.splice(handIdx, 1);
+  }
+  state.keeper.sap = Math.max(0, state.keeper.sap - planned.cost);
+  state.keeper.row.push(planned);
+
+  const prevSeason = state.activeSeason;
+  const shifted = planned.suit !== prevSeason;
+  if (shifted) {
+    state.previousSeason = prevSeason;
+    state.activeSeason = planned.suit;
+    state.keeper.seasonShifts += 1;
+    setWheelTargetToSuit(state, planned.suit);
+  }
+
+  let fxNote = '';
+  if (planned.effect) {
+    if (planned.effect.type === 'ward') {
+      state.keeper.ward += planned.effect.amount;
+      fxNote = ` (+${planned.effect.amount} Ward)`;
+    } else if (planned.effect.type === 'draw') {
+      drawCardsIntoSide(state.keeper, planned.effect.amount, state._keeperRng);
+      fxNote = ' (+1 Card)';
+    } else if (planned.effect.type === 'sap') {
+      state.keeper.sap += planned.effect.amount;
+      fxNote = ' (+1 Sap)';
+    }
+    // Peek +2 is not executed by Keeper (player-facing intel effect)
+  }
+
+  state.lastCausalStep = 3;
+  state.causalTimer = 3.0;
+  state.repriceFlashTimer = 1.2;
+
+  pushLog(state, `Keeper: ${planned.name} [${planned.suit}]${fxNote}`);
+  emitEvent(state, { type: 'keeper_play', suit: planned.suit, shifted });
+  if (shifted) {
+    emitEvent(state, { type: 'wheel_turn', suit: planned.suit });
+  }
+
+  return { played: true, card: planned, shifted };
 }
 
 export function endPlayerTurn(state) {
-  if (state.phase !== 'player_turn') return false;
-  if (
-    state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS &&
-    state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS
-  ) {
-    triggerHarvest(state);
-    return true;
-  }
-  if (!canEndPlayerTurn(state)) {
-    state.bannerText =
-      'Play at least 1 card first — End Turn is locked while you can play.';
-    state.bannerTimer = 2.6;
-    state.soundQueue.push('denied');
-    state.eventLog.push('PASS_REJECTED:playable_cards_remain');
-    return false;
-  }
-  if (state.cardsPlayedThisTurn === 0) {
-    state.eventLog.push('PASS_FORCED:no_playable_card');
-  }
-  queueKeeperTurn(state);
-  return true;
-}
-
-function queueKeeperTurn(state) {
-  if (state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS) {
-    if (state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS) {
-      triggerHarvest(state);
-    } else {
-      beginNextPlayerTurn(state);
-    }
-    return;
-  }
-  state.phase = 'keeper_delay';
-  state.phaseTimer = 0.72;
-}
-
-export function executeKeeperTurn(state) {
-  if (state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS) {
-    if (state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS) {
-      triggerHarvest(state);
-    } else {
-      beginNextPlayerTurn(state);
-    }
-    return false;
+  const gate = canEndTurn(state);
+  if (!gate.allowed) {
+    state.feedbackMessage = `Anti-Pass: Play at least 1 card first (${gate.playableCount} playable in hand).`;
+    state.feedbackKind = 'warn';
+    emitEvent(state, { type: 'blocked' });
+    return { ok: false, reason: gate.reason, playableCount: gate.playableCount };
   }
 
-  const intent = planKeeperIntent(state);
-  const chosen = intent.nextCard;
-  if (!chosen) {
-    triggerHarvest(state);
-    return false;
+  if (gate.isForcedPass) {
+    state.forcedPasses += 1;
+    state.player.forcedPassesThisRound += 1;
+    pushLog(state, 'You: Forced Pass (0 playable cards).');
   }
 
-  const idx = state.keeperHand.findIndex((c) => c.uid === chosen.uid);
-  if (idx >= 0) state.keeperHand.splice(idx, 1);
+  const keeperAct = executeKeeperTurn(state);
 
-  const slotIndex = state.keeperRow.length;
-  state.keeperRow.push(chosen);
-  state.soundQueue.push('card_play');
-
-  if (chosen.effect === 'draw') {
-    drawCards(
-      state.keeperDeck,
-      state.keeperDiscard,
-      state.keeperHand,
-      1,
-      GAME_CONSTANTS.MAX_HAND_SIZE,
-      state.rng
-    );
+  // Check if both rows have reached 4 slots -> Harvest!
+  if (state.player.row.length >= ROW_SLOTS && state.keeper.row.length >= ROW_SLOTS) {
+    resolveHarvest(state);
+    return { ok: true, harvested: true, forcedPass: gate.isForcedPass };
   }
 
-  const wheelResult = turnSeasonWheel(state, chosen.suit, 'keeper');
-
-  state.lastAction = {
-    actor: 'keeper',
-    card: chosen,
-    slotIndex,
-    fromSeason: wheelResult.fromSeason,
-    toSeason: wheelResult.toSeason,
-    boostedCount: wheelResult.boostedCount,
-    cutCount: wheelResult.cutCount,
-  };
-  state.causalHighlightTimer = 2.4;
-
-  state.bannerText = `Keeper played ${chosen.name} → Wheel turns to ${SUITS[chosen.suit].name}!`;
-  state.bannerTimer = 2.6;
-  state.eventLog.push(
-    `KEEPER_PLAY:${chosen.id}:${chosen.suit}:VAL=${chosen.currentValue}:P=${state.playerScore}:K=${state.keeperScore}`
-  );
-
-  drawCards(
-    state.keeperDeck,
-    state.keeperDiscard,
-    state.keeperHand,
-    1,
-    GAME_CONSTANTS.MAX_HAND_SIZE,
-    state.rng
-  );
-
-  if (
-    state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS &&
-    state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS
-  ) {
-    triggerHarvest(state);
-  } else if (state.playerRow.length >= GAME_CONSTANTS.ROW_SLOTS) {
-    state.phase = 'keeper_delay';
-    state.phaseTimer = 0.72;
-  } else {
-    beginNextPlayerTurn(state);
+  // Also safeguard against double forced-pass deadlock if hands & decks somehow empty
+  if (gate.isForcedPass && keeperAct.forcedPass) {
+    resolveHarvest(state);
+    return { ok: true, harvested: true, forcedPass: true };
   }
 
-  return true;
-}
-
-function beginNextPlayerTurn(state) {
+  // Advance to next turn in current round
   state.turnNumber += 1;
-  state.cardsPlayedThisTurn = 0;
-  state.sap = state.maxSap;
-  drawCards(
-    state.playerDeck,
-    state.playerDiscard,
-    state.playerHand,
-    1,
-    GAME_CONSTANTS.MAX_HAND_SIZE,
-    state.rng
-  );
-  repriceAllCards(state, false);
-  state.phase = 'player_turn';
+  state.turnOwner = 'player';
+  state.player.hasPlayedThisTurn = false;
+
+  // Player Sap refresh (plus Deep Roots carryover up to 2)
+  const carrySap = hasBoon(state.player.boons, 'deep_roots')
+    ? Math.min(2, state.player.sap)
+    : 0;
+  state.player.maxSap = getBaseSapForSide(state.player);
+  state.player.sap = state.player.maxSap + carrySap;
+
+  // Draw 1 card (2 with Bountiful Canopy)
+  const playerDrawCount = hasBoon(state.player.boons, 'bountiful_canopy') ? 2 : 1;
+  drawCardsIntoSide(state.player, playerDrawCount, state._playerRng);
+
+  // Keeper Sap refresh + 1 draw + new visible intent
+  state.keeper.maxSap = BASE_SAP;
+  state.keeper.sap = BASE_SAP;
+  drawCardsIntoSide(state.keeper, 1, state._keeperRng);
+  refreshKeeperIntent(state);
+
+  state.feedbackMessage =
+    state.player.row.length >= ROW_SLOTS
+      ? `Your row is full (4/4). Press Space / End Turn for Keeper's remaining play.`
+      : `Turn ${state.turnNumber}: Keeper now plans ${state.keeper.intent?.card?.name || 'next card'} (${state.keeper.intent?.suitShift || '-'}).`;
+  state.feedbackKind = 'info';
+
+  return { ok: true, harvested: false, forcedPass: gate.isForcedPass };
 }
 
-export function triggerHarvest(state) {
-  repriceAllCards(state, false);
+export function resolveHarvest(state) {
+  const playerBreakdown = computeSideHarvestBreakdown(
+    state.player,
+    state.keeper.ward,
+    state.activeSeason,
+    true
+  );
+  const keeperBreakdown = computeSideHarvestBreakdown(
+    state.keeper,
+    state.player.ward,
+    state.activeSeason,
+    true
+  );
 
-  const pScore = state.playerScore;
-  const kScore = state.keeperScore;
-
-  let winner = 'player';
-  if (pScore > kScore) {
+  let winner = 'tie';
+  if (playerBreakdown.total > keeperBreakdown.total) {
     winner = 'player';
-  } else if (kScore > pScore) {
+  } else if (keeperBreakdown.total > playerBreakdown.total) {
     winner = 'keeper';
-  } else {
-    const pActive = state.playerRow.filter((c) => c.suit === state.activeSeason).length;
-    const kActive = state.keeperRow.filter((c) => c.suit === state.activeSeason).length;
-    winner = pActive >= kActive ? 'player' : 'keeper';
+  } else if (playerBreakdown.cardSum !== keeperBreakdown.cardSum) {
+    winner = playerBreakdown.cardSum > keeperBreakdown.cardSum ? 'player' : 'keeper';
+  } else if (playerBreakdown.achievedCount !== keeperBreakdown.achievedCount) {
+    winner = playerBreakdown.achievedCount > keeperBreakdown.achievedCount ? 'player' : 'keeper';
   }
 
   if (winner === 'player') {
-    state.playerApples += 1;
-    state.soundQueue.push('harvest_win');
-  } else {
-    state.keeperApples += 1;
-    state.soundQueue.push('harvest_lose');
+    state.player.apples += 1;
+  } else if (winner === 'keeper') {
+    state.keeper.apples += 1;
   }
 
-  state.totalPlayerMatchScore += pScore;
-  state.totalKeeperMatchScore += kScore;
-
-  const comboNames = state.playerCombos.map((c) => c.name);
-  for (const c of state.playerCombos) {
-    if (!state.matchCombosAchieved.includes(c.id)) {
-      state.matchCombosAchieved.push(c.id);
-    }
+  const achievedNames = playerBreakdown.combos.filter((c) => c.achieved).map((c) => c.name);
+  for (const name of achievedNames) {
+    state.achievedCombosHistory.push({ round: state.round, name });
   }
 
-  const result = {
-    round: state.roundInfo.round,
-    name: state.roundInfo.name,
-    playerScore: pScore,
-    keeperScore: kScore,
+  const summary = {
+    round: state.round,
+    activeSeason: state.activeSeason,
     winner,
-    combos: comboNames,
-    comboBonus: state.playerComboBonus,
-    finalSeason: state.activeSeason,
+    player: playerBreakdown,
+    keeper: keeperBreakdown,
+    playerWard: state.player.ward,
+    keeperWard: state.keeper.ward,
+    achievedNames,
   };
-  state.roundResults.push(result);
-  state.phase = 'harvest';
-  state.phaseTimer = 0;
-  state.eventLog.push(
-    `HARVEST:R${result.round}:P=${pScore}:K=${kScore}:WIN=${winner}:APPLES=${state.playerApples}-${state.keeperApples}`
+
+  state.lastHarvest = summary;
+  state.roundHistory.push(summary);
+  state.keeper.intent = null;
+
+  pushLog(
+    state,
+    `Harvest R${state.round} (${state.activeSeason}): You ${playerBreakdown.total} vs Keeper ${keeperBreakdown.total} -> ${
+      winner === 'player' ? 'Golden Apple!' : winner === 'keeper' ? 'Keeper Apple' : 'Draw'
+    }`
   );
-}
 
-export function proceedFromHarvest(state) {
-  if (state.phase !== 'harvest') return false;
+  emitEvent(state, { type: 'harvest', won: winner === 'player' });
 
-  const matchOver =
-    state.playerApples >= GAME_CONSTANTS.APPLES_TO_WIN ||
-    state.keeperApples >= GAME_CONSTANTS.APPLES_TO_WIN ||
-    state.roundIndex + 1 >= GAME_CONSTANTS.MAX_ROUNDS;
-
-  if (matchOver) {
-    finalizeMatch(state);
-    return true;
+  // Determine if match is over
+  if (state.player.apples >= TARGET_APPLES) {
+    state.phase = 'WIN';
+    state.matchWinner = 'player';
+    state.feedbackMessage = `Victory! You gathered ${state.player.apples} Golden Apples!`;
+    return summary;
+  }
+  if (state.keeper.apples >= TARGET_APPLES) {
+    state.phase = 'LOSS';
+    state.matchWinner = 'keeper';
+    state.feedbackMessage = `Defeat! The Keeper gathered ${state.keeper.apples} Golden Apples.`;
+    return summary;
+  }
+  if (state.round >= MAX_ROUNDS) {
+    if (state.player.apples > state.keeper.apples) {
+      state.phase = 'WIN';
+      state.matchWinner = 'player';
+    } else if (state.keeper.apples > state.player.apples) {
+      state.phase = 'LOSS';
+      state.matchWinner = 'keeper';
+    } else {
+      const pSum = state.roundHistory.reduce((acc, r) => acc + r.player.total, 0);
+      const kSum = state.roundHistory.reduce((acc, r) => acc + r.keeper.total, 0);
+      if (pSum >= kSum) {
+        state.phase = 'WIN';
+        state.matchWinner = 'player';
+      } else {
+        state.phase = 'LOSS';
+        state.matchWinner = 'keeper';
+      }
+    }
+    return summary;
   }
 
-  const available = BOON_CATALOG.filter((b) => !state.boons.includes(b.id));
-  state.boonChoices = state.rng.sample(available, GAME_CONSTANTS.BOON_DRAFT_CHOICES);
-  state.hoveredBoonIndex = -1;
-  state.phase = 'boon_draft';
-  state.eventLog.push(`BOON_OFFER:${state.boonChoices.map((b) => b.id).join(',')}`);
+  state.phase = 'HARVEST';
+  state.feedbackMessage = `Round ${state.round} Harvest complete! Press Space/Enter to draft a Boon.`;
+  return summary;
+}
+
+export function proceedAfterHarvest(state) {
+  if (state.phase !== 'HARVEST') return false;
+  const available = BOONS.filter((b) => !state.player.boons.includes(b.id));
+  const pool = available.length >= 3 ? available : BOONS;
+  const choices = state._rng.shuffle(pool).slice(0, 3);
+  state.boonChoices = choices;
+  state.phase = 'BOON_DRAFT';
+  state.feedbackMessage = 'Draft 1 of 3 Orchard Boons (keys 1-3 or click).';
+  state.feedbackKind = 'info';
   return true;
 }
 
-export function chooseBoon(state, choiceIndex) {
-  if (state.phase !== 'boon_draft') return false;
+export function pickBoon(state, choiceIndex) {
+  if (state.phase !== 'BOON_DRAFT') return { ok: false, reason: 'NOT_BOON_DRAFT' };
   const boon = state.boonChoices[choiceIndex];
-  if (!boon) return false;
+  if (!boon) return { ok: false, reason: 'INVALID_BOON' };
 
-  state.boons.push(boon.id);
-  state.boonChoices = [];
-  state.soundQueue.push('boon_pick');
-  state.eventLog.push(`BOON_PICK:${boon.id}`);
+  if (!state.player.boons.includes(boon.id)) {
+    state.player.boons.push(boon.id);
+  }
+  pushLog(state, `Drafted Boon: ${boon.name} (${boon.shortRule})`);
+  emitEvent(state, { type: 'boon' });
 
-  setupRound(state, state.roundIndex + 1, false);
-  return true;
+  state.round += 1;
+  setupRound(state, false);
+  return { ok: true, boon };
 }
 
-function finalizeMatch(state) {
-  state.phase = 'end';
-  const won = state.playerApples >= state.keeperApples;
-  state.soundQueue.push(won ? 'match_win' : 'match_lose');
-
-  const bestRoundScore = state.roundResults.reduce(
-    (m, r) => Math.max(m, r.playerScore),
-    0
-  );
-  const updated = saveBestRecord({
-    won,
-    totalScore: state.totalPlayerMatchScore,
-    bestRoundScore,
-    uniqueCombos: state.matchCombosAchieved.length,
-    seed: state.seed,
-  });
-  if (updated) state.bestRecord = updated;
-  state.eventLog.push(
-    `MATCH_END:${won ? 'WIN' : 'LOSS'}:APPLES=${state.playerApples}-${state.keeperApples}:SCORE=${state.totalPlayerMatchScore}`
-  );
-}
-
-export function stepState(state, dt) {
-  state.simTime += dt;
-
-  const stiffness = 110;
-  const damping = 17;
-  const displacement = state.wheelTargetAngle - state.wheelAngle;
-  const accel = displacement * stiffness - state.wheelAngularVel * damping;
-  state.wheelAngularVel += accel * dt;
-  state.wheelAngle += state.wheelAngularVel * dt;
-  if (Math.abs(displacement) < 0.001 && Math.abs(state.wheelAngularVel) < 0.001) {
+export function stepAnimationState(state, dt) {
+  // Smooth fixed-timestep wheel rotation toward wheelTargetAngle
+  const diff = state.wheelTargetAngle - state.wheelAngle;
+  if (Math.abs(diff) > 0.0008) {
+    const spring = 14.0;
+    const damping = 0.78;
+    state.wheelAngularVel = (state.wheelAngularVel + diff * spring * dt) * damping;
+    state.wheelAngle += state.wheelAngularVel * dt * 10;
+    if (Math.abs(state.wheelTargetAngle - state.wheelAngle) < 0.002 && Math.abs(state.wheelAngularVel) < 0.02) {
+      state.wheelAngle = state.wheelTargetAngle;
+      state.wheelAngularVel = 0;
+    }
+  } else {
     state.wheelAngle = state.wheelTargetAngle;
     state.wheelAngularVel = 0;
   }
 
-  if (state.wheelSpinFlash > 0) {
-    state.wheelSpinFlash = Math.max(0, state.wheelSpinFlash - dt * 1.4);
+  if (state.causalTimer > 0) {
+    state.causalTimer = Math.max(0, state.causalTimer - dt);
   }
-  if (state.causalHighlightTimer > 0) {
-    state.causalHighlightTimer = Math.max(0, state.causalHighlightTimer - dt);
-  }
-  if (state.bannerTimer > 0) {
-    state.bannerTimer = Math.max(0, state.bannerTimer - dt);
-  }
-
-  const decayList = (list) => {
-    for (const c of list) {
-      if (c.repricePulse > 0) {
-        c.repricePulse = Math.max(0, c.repricePulse - dt * 1.8);
-      }
-    }
-  };
-  decayList(state.playerHand);
-  decayList(state.playerRow);
-  decayList(state.keeperRow);
-
-  if (state.phase === 'keeper_delay') {
-    state.phaseTimer -= dt;
-    if (state.phaseTimer <= 0) {
-      executeKeeperTurn(state);
-    }
+  if (state.repriceFlashTimer > 0) {
+    state.repriceFlashTimer = Math.max(0, state.repriceFlashTimer - dt);
   }
 }
 
-export function simulateFullMatch(seed = 1) {
-  const state = createGameState(seed, { startImmediately: true });
-  let safety = 0;
+export function getMatchTotalScore(state) {
+  return state.roundHistory.reduce((acc, r) => acc + r.player.total, 0);
+}
 
-  while (state.phase !== 'end' && safety < 500) {
-    safety += 1;
-    if (state.phase === 'player_turn') {
-      let bestIdx = -1;
-      let bestVal = -999;
-      for (let i = 0; i < state.playerHand.length; i++) {
-        if (!canPlayHandCard(state, i)) continue;
-        const card = state.playerHand[i];
-        const boosted =
-          state.playerRow.filter((c) => c.suit === card.suit).length * 2 +
-          card.baseValue +
-          2;
-        if (boosted > bestVal) {
-          bestVal = boosted;
-          bestIdx = i;
-        }
-      }
-      if (bestIdx >= 0) {
-        playPlayerCard(state, bestIdx);
-      } else {
-        endPlayerTurn(state);
-      }
-    } else if (state.phase === 'keeper_delay') {
-      executeKeeperTurn(state);
-    } else if (state.phase === 'harvest') {
-      proceedFromHarvest(state);
-    } else if (state.phase === 'boon_draft') {
-      chooseBoon(state, 0);
-    } else {
-      break;
-    }
-  }
-
+export function serializeSnapshot(state) {
   return {
     seed: state.seed,
     phase: state.phase,
-    playerApples: state.playerApples,
-    keeperApples: state.keeperApples,
-    totalPlayerMatchScore: state.totalPlayerMatchScore,
-    totalKeeperMatchScore: state.totalKeeperMatchScore,
-    roundsPlayed: state.roundResults.length,
-    boonsDrafted: state.boons.slice(),
-    combosAchieved: state.matchCombosAchieved.slice(),
-    eventLog: state.eventLog.slice(),
-    rngSignature: state.rng.signature(),
+    round: state.round,
+    turnNumber: state.turnNumber,
+    activeSeason: state.activeSeason,
+    forcedPasses: state.forcedPasses,
+    player: {
+      apples: state.player.apples,
+      sap: state.player.sap,
+      ward: state.player.ward,
+      seasonShifts: state.player.seasonShifts,
+      boons: state.player.boons.slice(),
+      hand: state.player.hand.map((c) => c.id),
+      row: state.player.row.map((c) => c.id),
+    },
+    keeper: {
+      apples: state.keeper.apples,
+      ward: state.keeper.ward,
+      seasonShifts: state.keeper.seasonShifts,
+      row: state.keeper.row.map((c) => c.id),
+      intentCard: state.keeper.intent?.card?.id || null,
+      intentProjected: state.keeper.intent?.projectedScore ?? null,
+    },
+    roundScores: state.roundHistory.map((r) => ({
+      round: r.round,
+      player: r.player.total,
+      keeper: r.keeper.total,
+      winner: r.winner,
+    })),
   };
 }
 
-export { CARD_BY_ID, BOON_BY_ID, COMBO_CATALOG, SUIT_ORDER };
+export { BOON_BY_ID };

@@ -1,132 +1,116 @@
-// The Keeper AI — deterministic opponent planning and visible intent projection.
+/**
+ * Keeper AI & Visible Intent Projection for Seasonwheel Orchard.
+ *
+ * Invariants:
+ * 1. Keeper's visible projected score strictly uses computeSideHarvestBreakdown
+ *    including Player's current active Ward (projected == actual post-Ward harvest).
+ * 2. Keeper AI never scores bonus utility for card effects it does not actually execute
+ *    (e.g., Peek +2, +1 Sap, +1 Card receive 0 utility bias; only executed Ward 2
+ *    and real repriced/combo harvest points are evaluated).
+ */
 
-import { SUITS, oppositeSuit, suitDelta, evaluateCombos, GAME_CONSTANTS } from './card-catalog.js';
+import { computeSideHarvestBreakdown, ROW_SLOTS } from './state.js';
 
-export function scoreKeeperCandidate(card, state, aggression = 1.0) {
-  const newSeason = card.suit;
-  const simKeeperRow = [...state.keeperRow, card];
+export function computeKeeperIntentProjection(state, candidateCard) {
+  if (!candidateCard) return null;
 
-  let keeperTotal = 0;
-  for (const c of simKeeperRow) {
-    const delta = suitDelta(c.suit, newSeason, {
-      activeBonus: GAME_CONSTANTS.ACTIVE_SUIT_BONUS,
-      oppositePenalty: GAME_CONSTANTS.OPPOSITE_SUIT_PENALTY,
-    });
-    keeperTotal += Math.max(0, c.baseValue + delta);
-  }
-  const keeperCombos = evaluateCombos(
-    simKeeperRow,
-    newSeason,
-    [...state.keeperWheelHistory, newSeason]
-  );
-  keeperTotal += keeperCombos.totalBonus;
+  const simSeason = candidateCard.suit;
+  const shifted = simSeason !== state.activeSeason;
+  const executedWardGain = candidateCard.effect?.type === 'ward' ? candidateCard.effect.amount : 0;
 
-  const hasDeepRoots = state.boons.includes('deep_roots');
-  const hasMulchCloak = state.boons.includes('mulch_cloak');
-  const playerOpts = {
-    activeBonus: hasDeepRoots ? 3 : GAME_CONSTANTS.ACTIVE_SUIT_BONUS,
-    oppositePenalty: hasMulchCloak ? 0 : GAME_CONSTANTS.OPPOSITE_SUIT_PENALTY,
+  const simKeeper = {
+    ...state.keeper,
+    row: [...state.keeper.row, candidateCard],
+    seasonShifts: state.keeper.seasonShifts + (shifted ? 1 : 0),
+    ward: state.keeper.ward + executedWardGain,
   };
 
-  let playerBefore = 0;
-  let playerAfter = 0;
-  for (const c of state.playerRow) {
-    playerBefore += Math.max(0, c.baseValue + suitDelta(c.suit, state.activeSeason, playerOpts));
-    playerAfter += Math.max(0, c.baseValue + suitDelta(c.suit, newSeason, playerOpts));
-  }
-  const disruption = playerBefore - playerAfter;
-
-  // Only effects executeKeeperTurn actually resolves may score here.
-  // Keeper has no Sap economy and no shield against the player, so
-  // shield/sap/peek cards are plain harvest cards in Keeper hands;
-  // draw is the one effect the Keeper really triggers.
-  const effectScore = card.effect === 'draw' ? 0.8 : 0;
-
-  const remainingSlots = GAME_CONSTANTS.ROW_SLOTS - state.keeperRow.length;
-  const finisherBonus = remainingSlots === 1 ? card.baseValue * 0.45 : 0;
-
-  return keeperTotal + disruption * (0.85 * aggression) + effectScore + finisherBonus;
-}
-
-export function planKeeperIntent(state) {
-  if (state.keeperRow.length >= GAME_CONSTANTS.ROW_SLOTS || state.keeperHand.length === 0) {
-    return {
-      nextCard: null,
-      secondCard: null,
-      projectedCardValue: 0,
-      projectedRowTotal: 0,
-      projectedRawRowTotal: 0,
-      wardApplied: state.playerShield ?? 0,
-      projectedSwing: 0,
-      targetSeason: state.activeSeason,
-    };
-  }
-
-  const aggression = state.roundInfo?.keeperAggression ?? 1.0;
-
-  const scored = state.keeperHand.map((card, handIndex) => ({
-    card,
-    handIndex,
-    score: scoreKeeperCandidate(card, state, aggression),
-  }));
-
-  scored.sort((a, b) => {
-    if (Math.abs(b.score - a.score) > 1e-6) return b.score - a.score;
-    return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
-  });
-
-  const best = scored[0].card;
-  const second = scored.length > 1 ? scored[1].card : null;
-  const targetSeason = best.suit;
-
-  const projectedCardValue = Math.max(
-    0,
-    best.baseValue + suitDelta(best.suit, targetSeason, {
-      activeBonus: GAME_CONSTANTS.ACTIVE_SUIT_BONUS,
-      oppositePenalty: GAME_CONSTANTS.OPPOSITE_SUIT_PENALTY,
-    })
+  const playerRowFull = state.player.row.length >= ROW_SLOTS;
+  const breakdown = computeSideHarvestBreakdown(
+    simKeeper,
+    state.player.ward,
+    simSeason,
+    playerRowFull
   );
-
-  const simRow = [...state.keeperRow, best];
-  let projectedRawRowTotal = 0;
-  for (const c of simRow) {
-    projectedRawRowTotal += Math.max(
-      0,
-      c.baseValue + suitDelta(c.suit, targetSeason, {
-        activeBonus: GAME_CONSTANTS.ACTIVE_SUIT_BONUS,
-        oppositePenalty: GAME_CONSTANTS.OPPOSITE_SUIT_PENALTY,
-      })
-    );
-  }
-  const simCombos = evaluateCombos(simRow, targetSeason, [
-    ...state.keeperWheelHistory,
-    targetSeason,
-  ]);
-  // Full combo total, exactly as recomputeScores will award it (no cap).
-  projectedRawRowTotal += simCombos.totalBonus;
-  // The player's Ward (playerShield) cuts the Keeper's real score in
-  // recomputeScores, so the projection must apply it too: the HUD number
-  // is the score the Keeper will actually have after this play.
-  const wardApplied = state.playerShield ?? 0;
-  const projectedRowTotal = Math.max(0, projectedRawRowTotal - wardApplied);
-
-  const oppToTarget = oppositeSuit(targetSeason);
-  const hurtPlayerCount = state.playerRow.filter((c) => c.suit === oppToTarget).length;
-  const boostKeeperCount = simRow.filter((c) => c.suit === targetSeason).length;
 
   return {
-    nextCard: best,
-    secondCard: second,
-    projectedCardValue,
-    projectedRowTotal,
-    projectedRawRowTotal,
-    wardApplied,
-    // Swing is measured against the Keeper's current real (post-Ward)
-    // score, the same basis as projectedRowTotal.
-    projectedSwing: projectedRowTotal - state.keeperScore,
-    targetSeason,
-    hurtPlayerCount,
-    boostKeeperCount,
-    suitName: SUITS[targetSeason].name,
+    card: candidateCard,
+    suitShift: simSeason,
+    willShiftSeason: shifted,
+    projectedBreakdown: breakdown,
+    projectedScore: breakdown.total,
+    projectedRawScore: breakdown.rawTotal,
+    playerWardDeducted: breakdown.wardBlocked,
   };
+}
+
+/**
+ * Pure heuristic evaluation for Keeper's candidate play.
+ * Strictly evaluates:
+ * - Keeper's actual projected Harvest score (repriced + combos - player.ward)
+ * - Minus Player's actual repriced score under simSeason after Keeper's executed Ward
+ * Zero score bonus for Peek +2, +1 Sap, or +1 Card.
+ */
+export function scoreKeeperCandidate(state, candidateCard) {
+  const projection = computeKeeperIntentProjection(state, candidateCard);
+  if (!projection) return -Infinity;
+
+  const simSeason = candidateCard.suit;
+  const executedWardGain = candidateCard.effect?.type === 'ward' ? candidateCard.effect.amount : 0;
+  const simKeeperWard = state.keeper.ward + executedWardGain;
+
+  const keeperRowFullAfter = state.keeper.row.length + 1 >= ROW_SLOTS;
+  const playerBreakdown = computeSideHarvestBreakdown(
+    state.player,
+    simKeeperWard,
+    simSeason,
+    keeperRowFullAfter
+  );
+
+  // When player row is still empty on Turn 1, player will inevitably score >= 4 card points
+  // at Harvest, so executed Keeper Ward will genuinely reduce player's Harvest score.
+  const expectedPlayerRaw =
+    state.player.row.length === 0 ? Math.max(playerBreakdown.rawTotal, 4) : playerBreakdown.rawTotal;
+  const expectedPlayerNet = Math.max(0, expectedPlayerRaw - simKeeperWard);
+
+  const openCombosCount = projection.projectedBreakdown.combos.filter(
+    (c) => c.status === 'open'
+  ).length;
+
+  return (
+    projection.projectedScore -
+    expectedPlayerNet +
+    openCombosCount * 0.05 +
+    candidateCard.base * 0.001
+  );
+}
+
+export function chooseKeeperIntent(state) {
+  const affordable = state.keeper.hand.filter((c) => c.cost <= state.keeper.sap);
+  const candidates = affordable.length > 0 ? affordable : state.keeper.hand;
+  if (candidates.length === 0) return null;
+
+  let bestCard = candidates[0];
+  let bestScore = -Infinity;
+  for (const card of candidates) {
+    const score = scoreKeeperCandidate(state, card);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCard = card;
+    }
+  }
+
+  return computeKeeperIntentProjection(state, bestCard);
+}
+
+export function getPeekPreviewCards(state) {
+  const count = Math.min(2, state.player.peekRevealedCount || 0);
+  if (count <= 0) return [];
+
+  const plannedId = state.keeper.intent?.card?.id || null;
+  const remaining = state.keeper.hand.filter((c) => c.id !== plannedId);
+  const ranked = remaining
+    .slice()
+    .sort((a, b) => scoreKeeperCandidate(state, b) - scoreKeeperCandidate(state, a));
+  return ranked.slice(0, count);
 }

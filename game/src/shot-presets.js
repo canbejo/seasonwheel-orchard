@@ -1,182 +1,145 @@
-// Deterministic Screenshot State Presets for ?shot=start|play|end&seed=1.
+/**
+ * Deterministic ?shot=start|play|end&seed=1 presets built via real game engine actions.
+ */
 
 import {
-  CARD_BY_ID,
-  ORCHARD_ROUNDS,
-  SUITS,
-} from './card-catalog.js';
-import {
-  createGameState,
-  instantiateCard,
-  repriceAllCards,
-  turnSeasonWheel,
+  ROW_SLOTS,
+  computeSideHarvestBreakdown,
+  createMatch,
+  drainEvents,
+  endPlayerTurn,
+  getCardEffectiveValue,
+  pickBoon,
+  playPlayerCard,
+  proceedAfterHarvest,
+  startGameFromTitle,
 } from './state.js';
 
-export function buildShotState(shotName, seed = 1) {
-  const mode = String(shotName || '').toLowerCase();
+function chooseBestPlayableIndex(state) {
+  let bestIdx = -1;
+  let bestGain = -Infinity;
 
-  if (mode === 'start') {
-    const state = createGameState(seed, { startImmediately: false });
-    state.phase = 'start';
-    state.activeSeason = 'bloom';
-    state.wheelAngle = SUITS.bloom.angle;
-    state.wheelTargetAngle = SUITS.bloom.angle;
-    state.simTime = 1.25;
-    repriceAllCards(state, false);
-    return state;
-  }
+  for (let i = 0; i < state.player.hand.length; i++) {
+    const card = state.player.hand[i];
+    if (card.cost > state.player.sap) continue;
 
-  if (mode === 'play') {
-    const state = createGameState(seed, { startImmediately: true });
-    state.phase = 'player_turn';
-    state.roundIndex = 1;
-    state.roundInfo = ORCHARD_ROUNDS[1];
-    state.turnNumber = 3;
-    state.playerApples = 1;
-    state.keeperApples = 0;
-    state.boons = ['cider_press'];
-    state.sap = 2;
-    state.maxSap = 3;
-    state.playerShield = 2;
-    state.peekCharges = 1;
-    state.simTime = 2.4;
-
-    state.activeSeason = 'sun';
-    state.previousSeason = 'sun';
-    state.wheelAngle = SUITS.sun.angle;
-    state.wheelTargetAngle = SUITS.sun.angle;
-    // Rows below are sun/bloom/bloom (player) and rain/frost (keeper), so
-    // each side's own turn history matches its row. The turnSeasonWheel
-    // call further down appends the player's latest bloom turn.
-    state.playerWheelHistory = ['sun', 'bloom'];
-    state.keeperWheelHistory = ['rain', 'frost'];
-    state.playerTurnedSuits = ['sun', 'bloom'];
-    state.cardsPlayedThisTurn = 1;
-
-    const p1 = instantiateCard(CARD_BY_ID['sun_03'], 'shot_p1', 'player');
-    p1.isFirstInRound = true;
-    const p2 = instantiateCard(CARD_BY_ID['blm_02'], 'shot_p2', 'player');
-    const p3 = instantiateCard(CARD_BY_ID['blm_06'], 'shot_p3', 'player');
-    state.playerRow = [p1, p2, p3];
-
-    const k1 = instantiateCard(CARD_BY_ID['ran_09'], 'shot_k1', 'keeper');
-    const k2 = instantiateCard(CARD_BY_ID['frs_06'], 'shot_k2', 'keeper');
-    state.keeperRow = [k1, k2];
-
-    state.playerHand = [
-      instantiateCard(CARD_BY_ID['blm_03'], 'shot_h1', 'player'),
-      instantiateCard(CARD_BY_ID['ran_06'], 'shot_h2', 'player'),
-      instantiateCard(CARD_BY_ID['sun_01'], 'shot_h3', 'player'),
-      instantiateCard(CARD_BY_ID['frs_04'], 'shot_h4', 'player'),
-      instantiateCard(CARD_BY_ID['blm_09'], 'shot_h5', 'player'),
-    ];
-
-    state.keeperHand = [
-      instantiateCard(CARD_BY_ID['ran_07'], 'shot_kh1', 'keeper'),
-      instantiateCard(CARD_BY_ID['ran_03'], 'shot_kh2', 'keeper'),
-      instantiateCard(CARD_BY_ID['sun_06'], 'shot_kh3', 'keeper'),
-    ];
-
-    repriceAllCards(state, false);
-    const wheelRes = turnSeasonWheel(state, 'bloom', 'player');
-
-    state.wheelAngle = SUITS.bloom.angle;
-    state.wheelTargetAngle = SUITS.bloom.angle;
-    state.wheelSpinFlash = 0.85;
-    state.lastAction = {
-      actor: 'player',
-      card: p3,
-      slotIndex: 2,
-      fromSeason: wheelRes.fromSeason,
-      toSeason: wheelRes.toSeason,
-      boostedCount: wheelRes.boostedCount,
-      cutCount: wheelRes.cutCount,
+    // Evaluate real projected swing if player plays this card
+    const simSeason = card.suit;
+    const simPlayer = {
+      ...state.player,
+      row: [...state.player.row, card],
+      seasonShifts: state.player.seasonShifts + (card.suit !== state.activeSeason ? 1 : 0),
     };
-    state.showCausalCallouts = true;
-    state.causalHighlightTimer = 3.0;
-    state.bannerText =
-      `Played Apple Coronet → Wheel turns Sun → Bloom (+2 Bloom ▲, −1 Rain ▼) · ${state.playerCombos.length} Combos Active (+${state.playerComboBonus} pts)!`;
-    state.bannerTimer = 3.0;
-    state.hoveredHandIndex = -1;
+    const simWard = state.player.ward + (card.effect?.type === 'ward' ? card.effect.amount : 0);
+    const pAfter = computeSideHarvestBreakdown(simPlayer, state.keeper.ward, simSeason, state.keeper.row.length >= ROW_SLOTS);
+    const kAfter = computeSideHarvestBreakdown(state.keeper, simWard, simSeason, simPlayer.row.length >= ROW_SLOTS);
+    const fxBonus =
+      (card.effect?.type === 'draw' ? 1.5 : 0) +
+      (card.effect?.type === 'sap' ? 1.2 : 0) +
+      (card.effect?.type === 'ward' ? 2.0 : 0);
+    const gain = pAfter.total - kAfter.total + fxBonus + getCardEffectiveValue(card, simSeason, state.player.boons).finalValue * 0.1;
+    if (gain > bestGain) {
+      bestGain = gain;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
 
-    return state;
+function buildPlayShot(seed) {
+  const state = createMatch(seed, { startPhase: 'START' });
+  startGameFromTitle(state);
+
+  // Play Round 1 cleanly to completion so Round 2 has a drafted Boon + Golden Apple tally
+  let guard = 0;
+  while (state.phase === 'PLAY' && guard++ < 20) {
+    if (state.player.row.length < ROW_SLOTS) {
+      const idx = chooseBestPlayableIndex(state);
+      if (idx >= 0) playPlayerCard(state, idx);
+    }
+    endPlayerTurn(state);
+  }
+  if (state.phase === 'HARVEST') {
+    proceedAfterHarvest(state);
+  }
+  if (state.phase === 'BOON_DRAFT') {
+    // Prefer Thornward Hedge or Rich Sapwood if offered, else first choice
+    const prefIdx = state.boonChoices.findIndex(
+      (b) => b.id === 'thornward_hedge' || b.id === 'rich_sapwood' || b.id === 'sunlit_graft'
+    );
+    pickBoon(state, prefIdx >= 0 ? prefIdx : 0);
   }
 
-  if (mode === 'end') {
-    const state = createGameState(seed, { startImmediately: true });
-    state.phase = 'end';
-    state.simTime = 4.0;
-    state.activeSeason = 'bloom';
-    state.wheelAngle = SUITS.bloom.angle;
-    state.wheelTargetAngle = SUITS.bloom.angle;
-    state.playerApples = 3;
-    state.keeperApples = 1;
-    state.boons = ['deep_roots', 'cider_press', 'rich_sapwood'];
-    state.roundResults = [
-      {
-        round: 1,
-        name: 'Vernal Thaw',
-        playerScore: 27,
-        keeperScore: 21,
-        winner: 'player',
-        combos: ['Zero-Cost Bloom', 'Season Chorus', 'Warm Canopy'],
-        comboBonus: 7,
-        finalSeason: 'bloom',
-      },
-      {
-        round: 2,
-        name: 'High Solstice',
-        playerScore: 23,
-        keeperScore: 26,
-        winner: 'keeper',
-        combos: ['Equinox Flip'],
-        comboBonus: 3,
-        finalSeason: 'rain',
-      },
-      {
-        round: 3,
-        name: 'Monsoon Bough',
-        playerScore: 31,
-        keeperScore: 24,
-        winner: 'player',
-        combos: ['Full Cycle', 'Season Turner', 'Mist & Rime'],
-        comboBonus: 10,
-        finalSeason: 'rain',
-      },
-      {
-        round: 4,
-        name: 'First Hoarfrost',
-        playerScore: 34,
-        keeperScore: 25,
-        winner: 'player',
-        combos: ['Triple Bough', 'Season Chorus', 'Ascending Sap'],
-        comboBonus: 10,
-        finalSeason: 'frost',
-      },
-    ];
-    state.totalPlayerMatchScore = 115;
-    state.totalKeeperMatchScore = 96;
-    state.matchCombosAchieved = [
-      'full_cycle',
-      'same_suit_chain',
-      'opposite_flip',
-      'zero_cost_bloom',
-      'season_finale',
-      'rising_sap',
-      'warm_canopy',
-      'deep_dormancy',
-      'wheel_master',
-    ];
-    state.bestRecord = {
-      wins: 3,
-      matches: 4,
-      bestScore: 115,
-      bestRoundScore: 34,
-      mostCombos: 9,
-      lastSeed: state.seed,
-    };
-    return state;
+  // In Round 2: play Turn 1 & Turn 2 so both rows hold 2 cards, then play Turn 3 card mid-action
+  for (let t = 0; t < 2 && state.phase === 'PLAY'; t++) {
+    const idx = chooseBestPlayableIndex(state);
+    if (idx >= 0) playPlayerCard(state, idx);
+    endPlayerTurn(state);
   }
 
-  return null;
+  if (state.phase === 'PLAY' && state.player.row.length < ROW_SLOTS) {
+    // Pick a card that turns the wheel and preferably grants Ward or spends Sap so NEED X SAP + badges shine
+    let chosenIdx = state.player.hand.findIndex(
+      (c) => c.cost <= state.player.sap && c.suit !== state.activeSeason && c.effect?.type === 'ward'
+    );
+    if (chosenIdx < 0) {
+      chosenIdx = state.player.hand.findIndex(
+        (c) => c.cost <= state.player.sap && c.suit !== state.activeSeason && c.cost >= 2
+      );
+    }
+    if (chosenIdx < 0) {
+      chosenIdx = chooseBestPlayableIndex(state);
+    }
+    if (chosenIdx >= 0) {
+      playPlayerCard(state, chosenIdx);
+    }
+    // Snap wheel smoothly to target so 1-play screenshot shows exact aligned rotation
+    state.wheelAngle = state.wheelTargetAngle;
+    state.wheelAngularVel = 0;
+    state.lastCausalStep = 3;
+    state.causalTimer = 3.5;
+    state.repriceFlashTimer = 0.8;
+  }
+
+  drainEvents(state);
+  return state;
+}
+
+function buildEndShot(seed) {
+  const state = createMatch(seed, { startPhase: 'START' });
+  startGameFromTitle(state);
+
+  let guard = 0;
+  while (state.phase !== 'WIN' && state.phase !== 'LOSS' && guard++ < 200) {
+    if (state.phase === 'PLAY') {
+      if (state.player.row.length < ROW_SLOTS) {
+        // Play up to 2 strong cards if affordable so player utilizes Sap well
+        for (let p = 0; p < 2 && state.player.row.length < ROW_SLOTS; p++) {
+          const idx = chooseBestPlayableIndex(state);
+          if (idx >= 0) {
+            playPlayerCard(state, idx);
+          } else {
+            break;
+          }
+        }
+      }
+      endPlayerTurn(state);
+    } else if (state.phase === 'HARVEST') {
+      proceedAfterHarvest(state);
+    } else if (state.phase === 'BOON_DRAFT') {
+      const prefIdx = state.boonChoices.findIndex(
+        (b) => b.id === 'sunlit_graft' || b.id === 'rich_sapwood' || b.id === 'harvest_tithe'
+      );
+      pickBoon(state, prefIdx >= 0 ? prefIdx : 0);
+    }
+  }
+
+  drainEvents(state);
+  return state;
+}
+
+export function createShotState(shotName, seed) {
+  if (shotName === 'play') return buildPlayShot(seed);
+  if (shotName === 'end') return buildEndShot(seed);
+  return createMatch(seed, { startPhase: 'START' });
 }

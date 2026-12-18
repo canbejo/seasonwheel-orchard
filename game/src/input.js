@@ -1,266 +1,214 @@
-// Pointer & Keyboard Input Controller for SEASONWHEEL ORCHARD.
+/**
+ * Mouse & Keyboard input controller mapped cleanly to logical 1280x800 canvas coordinates.
+ */
 
 import {
-  startGame,
-  playPlayerCard,
   endPlayerTurn,
-  proceedFromHarvest,
-  chooseBoon,
-  canPlayHandCard,
+  pickBoon,
+  playPlayerCard,
+  proceedAfterHarvest,
+  startGameFromTitle,
 } from './state.js';
-import {
-  CANVAS_W,
-  CANVAS_H,
-  LAYOUT,
-  getHandCardRects,
-  getBoonChoiceRects,
-} from './hud.js';
 
-function hitRect(px, py, rect) {
-  return (
-    px >= rect.x &&
-    px <= rect.x + rect.w &&
-    py >= rect.y &&
-    py <= rect.y + rect.h
-  );
-}
+export function createInputController(canvas, getState, ui, actions) {
+  function toCanvasCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: -1, y: -1 };
+    return {
+      x: ((clientX - rect.left) / rect.width) * 1280,
+      y: ((clientY - rect.top) / rect.height) * 800,
+    };
+  }
 
-export function clientToCanvas(canvas, clientX, clientY) {
-  const bounds = canvas.getBoundingClientRect();
-  const scaleX = CANVAS_W / Math.max(1, bounds.width);
-  const scaleY = CANVAS_H / Math.max(1, bounds.height);
-  return {
-    x: (clientX - bounds.left) * scaleX,
-    y: (clientY - bounds.top) * scaleY,
-  };
-}
+  function hitTest(x, y) {
+    // Check in reverse order so top-most overlays / buttons take priority
+    for (let i = ui.hitboxes.length - 1; i >= 0; i--) {
+      const box = ui.hitboxes[i];
+      if (x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h) {
+        return box;
+      }
+    }
+    return null;
+  }
 
-export function attachInput(canvas, getState, handlers) {
-  const { audio, onRestart, onNewSeed } = handlers;
+  function onPointerMove(e) {
+    const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+    const box = hitTest(x, y);
+    ui.hoverHandIndex = null;
+    ui.hoverBoonIndex = null;
+    ui.tooltip = null;
 
-  const updateHover = (x, y) => {
-    const state = getState();
-    let pointerCursor = false;
-    state.hoveredHandIndex = -1;
-    state.hoveredBoonIndex = -1;
+    if (!box) {
+      canvas.style.cursor = 'default';
+      return;
+    }
 
-    if (state.showHelpOverlay) {
+    if (box.type === 'hand_card') {
+      ui.hoverHandIndex = box.index;
       canvas.style.cursor = 'pointer';
-      return;
+      const card = getState().player.hand[box.index];
+      if (card) {
+        ui.tooltip = {
+          title: `${card.name} (${card.suit} · ${card.cost} Sap)`,
+          body: `${card.flavor} Base ${card.base}${card.effect ? ` · ${card.effect.label}` : ''}.`,
+          x,
+          y,
+        };
+      }
+    } else if (box.type === 'pick_boon') {
+      ui.hoverBoonIndex = box.index;
+      canvas.style.cursor = 'pointer';
+    } else if (box.type === 'combo_tooltip') {
+      canvas.style.cursor = 'help';
+      ui.tooltip = {
+        title: `${box.combo.name} (+${box.combo.points} pts · ${box.combo.status.toUpperCase()})`,
+        body: box.combo.description,
+        x,
+        y,
+      };
+    } else if (box.type === 'boon_tooltip') {
+      canvas.style.cursor = 'help';
+      ui.tooltip = {
+        title: `${box.boon.name} (${box.boon.shortRule})`,
+        body: box.boon.description,
+        x,
+        y,
+      };
+    } else {
+      canvas.style.cursor = 'pointer';
     }
+  }
 
-    if (state.phase === 'start') {
-      if (hitRect(x, y, LAYOUT.btnStartPlay)) pointerCursor = true;
-    } else if (state.phase === 'player_turn') {
-      const handRects = getHandCardRects(state.playerHand.length);
-      for (let i = 0; i < handRects.length; i++) {
-        if (hitRect(x, y, handRects[i])) {
-          state.hoveredHandIndex = i;
-          if (canPlayHandCard(state, i)) pointerCursor = true;
-          break;
-        }
-      }
-      if (
-        hitRect(x, y, LAYOUT.btnEndTurn) ||
-        hitRect(x, y, LAYOUT.btnMute) ||
-        hitRect(x, y, LAYOUT.btnHelp) ||
-        hitRect(x, y, LAYOUT.btnRestart)
-      ) {
-        pointerCursor = true;
-      }
-    } else if (state.phase === 'harvest') {
-      if (hitRect(x, y, LAYOUT.btnHarvestNext)) pointerCursor = true;
-    } else if (state.phase === 'boon_draft') {
-      const boonRects = getBoonChoiceRects();
-      for (let i = 0; i < state.boonChoices.length; i++) {
-        if (hitRect(x, y, boonRects[i])) {
-          state.hoveredBoonIndex = i;
-          pointerCursor = true;
-          break;
-        }
-      }
-    } else if (state.phase === 'end') {
-      if (hitRect(x, y, LAYOUT.btnPlayAgain) || hitRect(x, y, LAYOUT.btnNewSeed)) {
-        pointerCursor = true;
-      }
-    }
+  function onPointerLeave() {
+    ui.hoverHandIndex = null;
+    ui.hoverBoonIndex = null;
+    ui.tooltip = null;
+  }
 
-    canvas.style.cursor = pointerCursor ? 'pointer' : 'default';
-  };
-
-  const handleClick = (x, y) => {
+  function onClick(e) {
     const state = getState();
+    const { x, y } = toCanvasCoords(e.clientX, e.clientY);
+    const box = hitTest(x, y);
+    if (!box) return;
 
-    if (state.showHelpOverlay) {
-      state.showHelpOverlay = false;
-      return;
-    }
-
-    if (state.phase === 'start') {
-      if (hitRect(x, y, LAYOUT.btnStartPlay)) {
-        startGame(state);
-        audio.flush(state.soundQueue);
+    if (ui.showHelp) {
+      if (box.type === 'close_help' || box.type === 'btn_help') {
+        ui.showHelp = false;
       }
       return;
     }
 
-    if (state.phase === 'end') {
-      if (hitRect(x, y, LAYOUT.btnPlayAgain)) {
-        onRestart();
-      } else if (hitRect(x, y, LAYOUT.btnNewSeed)) {
-        onNewSeed();
-      }
-      return;
-    }
-
-    if (hitRect(x, y, LAYOUT.btnMute)) {
-      state.muted = audio.toggleMute();
-      return;
-    }
-    if (hitRect(x, y, LAYOUT.btnHelp)) {
-      state.showHelpOverlay = !state.showHelpOverlay;
-      return;
-    }
-    if (hitRect(x, y, LAYOUT.btnRestart)) {
-      onRestart();
-      return;
-    }
-
-    if (state.phase === 'harvest') {
-      if (hitRect(x, y, LAYOUT.btnHarvestNext)) {
-        proceedFromHarvest(state);
-        audio.flush(state.soundQueue);
-      }
-      return;
-    }
-
-    if (state.phase === 'boon_draft') {
-      const boonRects = getBoonChoiceRects();
-      for (let i = 0; i < state.boonChoices.length; i++) {
-        if (hitRect(x, y, boonRects[i])) {
-          chooseBoon(state, i);
-          audio.flush(state.soundQueue);
-          return;
-        }
-      }
-      return;
-    }
-
-    if (state.phase === 'player_turn') {
-      const handRects = getHandCardRects(state.playerHand.length);
-      for (let i = 0; i < handRects.length; i++) {
-        if (hitRect(x, y, handRects[i])) {
-          if (playPlayerCard(state, i)) {
-            audio.flush(state.soundQueue);
-          }
-          return;
-        }
-      }
-      if (hitRect(x, y, LAYOUT.btnEndTurn)) {
+    switch (box.type) {
+      case 'btn_help':
+        ui.showHelp = !ui.showHelp;
+        break;
+      case 'btn_mute':
+        actions.toggleMute();
+        break;
+      case 'btn_restart':
+      case 'restart_same':
+        actions.restartSeed(state.seed);
+        break;
+      case 'next_seed':
+        actions.restartSeed(state.seed + 1);
+        break;
+      case 'start_game':
+        startGameFromTitle(state);
+        actions.flushEvents();
+        break;
+      case 'hand_card':
+        playPlayerCard(state, box.index);
+        actions.flushEvents();
+        break;
+      case 'end_turn':
         endPlayerTurn(state);
-        audio.flush(state.soundQueue);
-      }
+        actions.flushEvents();
+        actions.checkPersist();
+        break;
+      case 'harvest_continue':
+        proceedAfterHarvest(state);
+        break;
+      case 'pick_boon':
+        pickBoon(state, box.index);
+        actions.flushEvents();
+        break;
+      default:
+        break;
     }
-  };
+  }
 
-  const onPointerMove = (e) => {
-    const pt = clientToCanvas(canvas, e.clientX, e.clientY);
-    updateHover(pt.x, pt.y);
-  };
-
-  const onPointerDown = (e) => {
-    if (e.button !== 0) return;
-    const pt = clientToCanvas(canvas, e.clientX, e.clientY);
-    handleClick(pt.x, pt.y);
-    updateHover(pt.x, pt.y);
-  };
-
-  const onKeyDown = (e) => {
+  function onKeyDown(e) {
     const state = getState();
     const key = e.key;
 
-    if (key === 'Escape' && state.showHelpOverlay) {
-      state.showHelpOverlay = false;
+    if (key === '?' || key === '/' || key === 'h' || key === 'H') {
+      e.preventDefault();
+      ui.showHelp = !ui.showHelp;
       return;
     }
+    if (key === 'Escape' && ui.showHelp) {
+      e.preventDefault();
+      ui.showHelp = false;
+      return;
+    }
+    if (ui.showHelp) return;
 
     if (key === 'm' || key === 'M') {
-      state.muted = audio.toggleMute();
+      e.preventDefault();
+      actions.toggleMute();
       return;
     }
-
-    if (key === '?' || key === 'h' || key === 'H') {
-      if (state.phase !== 'start' && state.phase !== 'end') {
-        state.showHelpOverlay = !state.showHelpOverlay;
-      }
-      return;
-    }
-
     if (key === 'r' || key === 'R') {
-      onRestart();
+      e.preventDefault();
+      actions.restartSeed(state.seed);
+      return;
+    }
+    if ((key === 'n' || key === 'N') && (state.phase === 'WIN' || state.phase === 'LOSS')) {
+      e.preventDefault();
+      actions.restartSeed(state.seed + 1);
       return;
     }
 
-    if (state.phase === 'start') {
-      if (key === 'Enter' || key === ' ') {
+    if (key >= '1' && key <= '6') {
+      const idx = Number(key) - 1;
+      if (state.phase === 'PLAY') {
         e.preventDefault();
-        startGame(state);
-        audio.flush(state.soundQueue);
-      }
-      return;
-    }
-
-    if (state.phase === 'end') {
-      if (key === 'Enter' || key === ' ') {
+        playPlayerCard(state, idx);
+        actions.flushEvents();
+      } else if (state.phase === 'BOON_DRAFT' && idx < 3) {
         e.preventDefault();
-        onRestart();
-      } else if (key === 'n' || key === 'N') {
-        onNewSeed();
+        pickBoon(state, idx);
+        actions.flushEvents();
       }
       return;
     }
 
-    if (state.phase === 'harvest') {
-      if (key === 'Enter' || key === ' ') {
-        e.preventDefault();
-        proceedFromHarvest(state);
-        audio.flush(state.soundQueue);
-      }
-      return;
-    }
-
-    if (state.phase === 'boon_draft') {
-      if (key === '1' || key === '2' || key === '3') {
-        const idx = Number.parseInt(key, 10) - 1;
-        chooseBoon(state, idx);
-        audio.flush(state.soundQueue);
-      }
-      return;
-    }
-
-    if (state.phase === 'player_turn') {
-      if (key >= '1' && key <= '6') {
-        const idx = Number.parseInt(key, 10) - 1;
-        if (playPlayerCard(state, idx)) {
-          audio.flush(state.soundQueue);
-        }
-        return;
-      }
-      if (key === ' ' || key === 'Enter') {
-        e.preventDefault();
+    if (key === ' ' || key === 'Enter') {
+      e.preventDefault();
+      if (state.phase === 'START') {
+        startGameFromTitle(state);
+        actions.flushEvents();
+      } else if (state.phase === 'PLAY') {
         endPlayerTurn(state);
-        audio.flush(state.soundQueue);
+        actions.flushEvents();
+        actions.checkPersist();
+      } else if (state.phase === 'HARVEST') {
+        proceedAfterHarvest(state);
+      } else if (state.phase === 'WIN' || state.phase === 'LOSS') {
+        actions.restartSeed(state.seed);
       }
     }
-  };
+  }
 
-  canvas.addEventListener('pointermove', onPointerMove);
-  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('mousemove', onPointerMove);
+  canvas.addEventListener('mouseleave', onPointerLeave);
+  canvas.addEventListener('click', onClick);
   window.addEventListener('keydown', onKeyDown);
 
   return () => {
-    canvas.removeEventListener('pointermove', onPointerMove);
-    canvas.removeEventListener('pointerdown', onPointerDown);
+    canvas.removeEventListener('mousemove', onPointerMove);
+    canvas.removeEventListener('mouseleave', onPointerLeave);
+    canvas.removeEventListener('click', onClick);
     window.removeEventListener('keydown', onKeyDown);
   };
 }

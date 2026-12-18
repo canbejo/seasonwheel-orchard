@@ -1,506 +1,206 @@
-// Giant Season Wheel centerpiece renderer + 1→2→3 Mid-Action Causal Annotations.
+/**
+ * Procedural Canvas 2D Giant Season Wheel (hero centerpiece of the board).
+ */
 
-import { PALETTE, SUITS, SUIT_ORDER, oppositeSuit } from './card-catalog.js';
-import { drawSuitEmblem, roundRectPath, uiFont } from './render-cards.js';
+import { OPPOSITE_SUIT, PALETTE, SUITS, SUIT_INDEX, SUIT_META } from './card-catalog.js';
+import { drawSuitGlyph, roundRectPath } from './render-icons.js';
 
-export function drawSeasonWheel(ctx, state, cx, cy, R, options = {}) {
-  const activeSuit = SUITS[state.activeSeason] || SUITS.bloom;
-  const oppId = oppositeSuit(state.activeSeason);
-  const oppSuit = SUITS[oppId] || SUITS.rain;
-  const wheelAngle = state.wheelAngle ?? activeSuit.angle;
-  const flash = state.wheelSpinFlash ?? 0;
-  const isHero = options.isHero ?? false;
+export const WHEEL_CENTER = { x: 640, y: 310, radius: 88 };
 
+export function renderSeasonWheel(ctx, state, hoverCard, timeSec) {
+  const { x: cx, y: cy, radius: r } = WHEEL_CENTER;
+  const activeSuit = state.activeSeason;
+  const oppositeSuit = OPPOSITE_SUIT[activeSuit];
+
+  ctx.save();
+
+  // Ambient aura matching active season
+  const activeMeta = SUIT_META[activeSuit];
+  const aura = ctx.createRadialGradient(cx, cy, r * 0.3, cx, cy, r + 48);
+  aura.addColorStop(0, activeMeta.tint);
+  aura.addColorStop(0.65, 'rgba(35, 22, 44, 0.25)');
+  aura.addColorStop(1, 'rgba(22, 14, 28, 0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 48, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer brass & plum bezel
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 11, 0, Math.PI * 2);
+  ctx.fillStyle = '#1b1123';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = PALETTE.borderGold;
+  ctx.stroke();
+
+  // Rotating Wheel Sectors
   ctx.save();
   ctx.translate(cx, cy);
+  ctx.rotate(state.wheelAngle);
 
-  const haloR = R * 1.32;
-  const halo = ctx.createRadialGradient(0, 0, R * 0.45, 0, 0, haloR);
-  halo.addColorStop(0, activeSuit.color + '44');
-  halo.addColorStop(0.55, activeSuit.color + '1c');
-  halo.addColorStop(1, 'rgba(22, 13, 28, 0)');
-  ctx.beginPath();
-  ctx.arc(0, 0, haloR, 0, Math.PI * 2);
-  ctx.fillStyle = halo;
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, 0, R + 8, 0, Math.PI * 2);
-  ctx.fillStyle = '#120a17';
-  ctx.fill();
-
-  const rimGrad = ctx.createLinearGradient(-R, -R, R, R);
-  rimGrad.addColorStop(0, PALETTE.brassLight);
-  rimGrad.addColorStop(0.35, PALETTE.brassMid);
-  rimGrad.addColorStop(0.7, PALETTE.brassDark);
-  rimGrad.addColorStop(1, PALETTE.brassLight);
-  ctx.beginPath();
-  ctx.arc(0, 0, R + 4, 0, Math.PI * 2);
-  ctx.fillStyle = rimGrad;
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, 0, R - 2, 0, Math.PI * 2);
-  ctx.fillStyle = PALETTE.woodDark;
-  ctx.fill();
-
-  const quadR = R - 5;
-  for (const suitId of SUIT_ORDER) {
-    const s = SUITS[suitId];
-    const isActive = suitId === state.activeSeason;
-    const isOpp = suitId === oppId;
-    const startA = s.angle - Math.PI / 4;
-    const endA = s.angle + Math.PI / 4;
+  for (let i = 0; i < SUITS.length; i++) {
+    const suit = SUITS[i];
+    const meta = SUIT_META[suit];
+    // Sector i centered at -PI/2 + i*PI/2 so wheelAngle=0 puts Bloom at top (-PI/2)
+    const midAngle = -Math.PI / 2 + i * (Math.PI / 2);
+    const startAngle = midAngle - Math.PI / 4;
+    const endAngle = midAngle + Math.PI / 4;
+    const isActive = suit === activeSuit;
+    const isOpposite = suit === oppositeSuit;
 
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.arc(0, 0, quadR, startA, endA);
+    ctx.arc(0, 0, r, startAngle, endAngle);
     ctx.closePath();
 
+    const wedgeGrad = ctx.createRadialGradient(0, 0, 14, 0, 0, r);
     if (isActive) {
-      const qg = ctx.createRadialGradient(0, 0, R * 0.15, 0, 0, quadR);
-      qg.addColorStop(0, s.light);
-      qg.addColorStop(0.5, s.color);
-      qg.addColorStop(1, s.dark);
-      ctx.fillStyle = qg;
-    } else if (isOpp) {
-      ctx.fillStyle = '#24142d';
+      wedgeGrad.addColorStop(0, meta.deep);
+      wedgeGrad.addColorStop(0.55, meta.accent);
+      wedgeGrad.addColorStop(1, meta.bright);
+    } else if (isOpposite) {
+      wedgeGrad.addColorStop(0, '#1e1326');
+      wedgeGrad.addColorStop(1, '#3b1e34');
     } else {
-      ctx.fillStyle = '#2c1a37';
+      wedgeGrad.addColorStop(0, '#22152b');
+      wedgeGrad.addColorStop(1, meta.deep);
     }
+    ctx.fillStyle = wedgeGrad;
     ctx.fill();
 
-    if (!isActive) {
-      ctx.save();
-      ctx.globalAlpha = isOpp ? 0.16 : 0.28;
-      ctx.fillStyle = s.color;
-      ctx.fill();
-      ctx.restore();
-    }
-
-    if (isActive) {
-      ctx.save();
-      ctx.strokeStyle = flash > 0.1 ? '#ffffff' : PALETTE.borderGoldBright;
-      ctx.lineWidth = 2.6;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    const iconDist = R * 0.62;
-    const ix = Math.cos(s.angle) * iconDist;
-    const iy = Math.sin(s.angle) * iconDist;
-
-    ctx.beginPath();
-    ctx.arc(ix, iy, R * 0.21, 0, Math.PI * 2);
-    ctx.fillStyle = isActive ? 'rgba(255, 250, 240, 0.92)' : 'rgba(22, 13, 28, 0.72)';
-    ctx.fill();
-    ctx.lineWidth = isActive ? 2 : 1.2;
-    ctx.strokeStyle = isActive ? '#ffffff' : s.color;
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = PALETTE.bgDeep;
     ctx.stroke();
 
-    drawSuitEmblem(ctx, suitId, ix, iy, R * 0.145, isActive ? 'magnolia' : '');
-
-    if (isActive || isOpp) {
-      const tagDist = R * 0.87;
-      const tx = Math.cos(s.angle) * tagDist;
-      const ty = Math.sin(s.angle) * tagDist;
-      const pw = isHero ? 38 : 34;
-      const ph = isHero ? 18 : 16;
-      roundRectPath(ctx, tx - pw / 2, ty - ph / 2, pw, ph, 7);
-      ctx.fillStyle = isActive ? PALETTE.upGreenBg : PALETTE.downRedBg;
-      ctx.fill();
-      ctx.lineWidth = 1.4;
-      ctx.strokeStyle = isActive ? PALETTE.upGreenBright : PALETTE.downRedBright;
-      ctx.stroke();
-
-      ctx.fillStyle = isActive ? PALETTE.upGreenBright : PALETTE.downRedBright;
-      ctx.font = uiFont(900, isHero ? 11 : 10);
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(isActive ? '+2' : '−1', tx, ty + 0.5);
-    }
-  }
-
-  for (let i = 0; i < 4; i++) {
-    const spokeA = Math.PI / 4 + (i * Math.PI) / 2;
+    // Inner arc accent
     ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(Math.cos(spokeA) * quadR, Math.sin(spokeA) * quadR);
-    ctx.strokeStyle = PALETTE.brassMid;
-    ctx.lineWidth = 2.6;
+    ctx.arc(0, 0, r - 8, startAngle + 0.08, endAngle - 0.08);
+    ctx.lineWidth = isActive ? 4 : 2;
+    ctx.strokeStyle = isActive ? '#ffffff' : meta.accent;
     ctx.stroke();
-  }
 
-  for (let i = 0; i < 12; i++) {
-    const a = (i * Math.PI * 2) / 12;
-    const rx = Math.cos(a) * (R + 0.5);
-    const ry = Math.sin(a) * (R + 0.5);
-    ctx.beginPath();
-    ctx.arc(rx, ry, i % 3 === 0 ? 3 : 1.7, 0, Math.PI * 2);
-    ctx.fillStyle = i % 3 === 0 ? '#fff3c4' : PALETTE.woodDark;
-    ctx.fill();
-  }
-
-  if (state.lastAction && state.lastAction.fromSeason !== state.lastAction.toSeason) {
-    const fromA = SUITS[state.lastAction.fromSeason].angle;
-    const toA = SUITS[state.lastAction.toSeason].angle;
-    let diff = toA - fromA;
-    while (diff <= -Math.PI) diff += Math.PI * 2;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-
+    // Suit Glyph & Label inside quadrant
+    const iconDist = r * 0.62;
+    const ix = Math.cos(midAngle) * iconDist;
+    const iy = Math.sin(midAngle) * iconDist;
     ctx.save();
-    ctx.beginPath();
-    ctx.arc(0, 0, R + 13, fromA, fromA + diff, diff < 0);
-    ctx.strokeStyle = PALETTE.borderGoldBright;
-    ctx.lineWidth = 3.5;
-    ctx.setLineDash([6, 4]);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    const endA = fromA + diff;
-    const ax = Math.cos(endA) * (R + 13);
-    const ay = Math.sin(endA) * (R + 13);
-    const tangent = endA + (diff >= 0 ? Math.PI / 2 : -Math.PI / 2);
-    ctx.translate(ax, ay);
-    ctx.rotate(tangent);
-    ctx.beginPath();
-    ctx.moveTo(6, 0);
-    ctx.lineTo(-5, -5);
-    ctx.lineTo(-5, 5);
-    ctx.closePath();
-    ctx.fillStyle = PALETTE.borderGoldBright;
-    ctx.fill();
-    ctx.restore();
-  }
-
-  ctx.save();
-  ctx.rotate(wheelAngle);
-
-  ctx.beginPath();
-  ctx.moveTo(-R * 0.28, -5);
-  ctx.lineTo(-R * 0.43, 0);
-  ctx.lineTo(-R * 0.28, 5);
-  ctx.closePath();
-  ctx.fillStyle = PALETTE.downRed;
-  ctx.fill();
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.1;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(R * 0.28, -9);
-  ctx.lineTo(R * 0.45, 0);
-  ctx.lineTo(R * 0.28, 9);
-  ctx.closePath();
-  ctx.fillStyle = PALETTE.brassLight;
-  ctx.fill();
-  ctx.strokeStyle = '#3b2006';
-  ctx.lineWidth = 1.8;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(R + 12, 0);
-  ctx.lineTo(R + 2, -8);
-  ctx.lineTo(R + 2, 8);
-  ctx.closePath();
-  ctx.fillStyle = PALETTE.borderGoldBright;
-  ctx.fill();
-  ctx.strokeStyle = '#2d1605';
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-  ctx.restore();
-
-  const hubR = R * 0.31;
-  ctx.beginPath();
-  ctx.arc(0, 0, hubR + 3, 0, Math.PI * 2);
-  ctx.fillStyle = PALETTE.brassMid;
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(0, 0, hubR, 0, Math.PI * 2);
-  ctx.fillStyle = PALETTE.bgDeep;
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = activeSuit.color;
-  ctx.stroke();
-
-  ctx.fillStyle = activeSuit.light;
-  ctx.font = uiFont(900, isHero ? 13 : 11);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(activeSuit.name.toUpperCase(), 0, -5);
-
-  ctx.fillStyle = PALETTE.upGreenBright;
-  ctx.font = uiFont(800, isHero ? 11 : 9.5);
-  ctx.fillText('+2 ACTIVE', 0, 10);
-
-  ctx.restore();
-
-  if (!isHero) {
-    drawSeasonStatusPlaques(ctx, state, cx, cy, R, activeSuit, oppSuit);
-  }
-}
-
-function drawSeasonStatusPlaques(ctx, state, cx, cy, R, activeSuit, oppSuit) {
-  const showCausal = state.showCausalCallouts || state.causalHighlightTimer > 0;
-
-  if (showCausal && state.lastAction) {
-    drawCausalStepAnnotations(ctx, state, cx, cy, R, activeSuit, oppSuit);
-    return;
-  }
-
-  const leftX = 264;
-  const rightX = 776;
-  const plaqueW = 236;
-  const plaqueH = 68;
-  const plaqueY = cy - plaqueH / 2;
-
-  ctx.save();
-  roundRectPath(ctx, leftX, plaqueY, plaqueW, plaqueH, 10);
-  ctx.fillStyle = 'rgba(26, 46, 39, 0.85)';
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.upGreen;
-  ctx.lineWidth = 1.8;
-  ctx.stroke();
-
-  drawSuitEmblem(ctx, activeSuit.id, leftX + 26, plaqueY + plaqueH / 2, 16);
-
-  ctx.fillStyle = PALETTE.upGreenBright;
-  ctx.font = uiFont(800, 10.5);
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('ACTIVE SEASON', leftX + 50, plaqueY + 21);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = uiFont(800, 15);
-  const bonusAmt = state.boons.includes('deep_roots') ? '+3' : '+2';
-  ctx.fillText(`${activeSuit.name} Cards ${bonusAmt}`, leftX + 50, plaqueY + 44);
-  ctx.restore();
-
-  ctx.save();
-  roundRectPath(ctx, rightX, plaqueY, plaqueW, plaqueH, 10);
-  ctx.fillStyle = 'rgba(60, 22, 34, 0.85)';
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.downRed;
-  ctx.lineWidth = 1.8;
-  ctx.stroke();
-
-  drawSuitEmblem(ctx, oppSuit.id, rightX + 26, plaqueY + plaqueH / 2, 16);
-
-  ctx.fillStyle = PALETTE.downRedBright;
-  ctx.font = uiFont(800, 10.5);
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText('OPPOSITE SEASON', rightX + 50, plaqueY + 21);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = uiFont(800, 15);
-  const penText = state.boons.includes('mulch_cloak') ? 'Cloaked (0)' : '−1 Value';
-  ctx.fillText(`${oppSuit.name}: ${penText}`, rightX + 50, plaqueY + 44);
-  ctx.restore();
-}
-
-function drawCausalStepAnnotations(ctx, state, cx, cy, R, activeSuit, oppSuit) {
-  const act = state.lastAction;
-  const card = act.card;
-  const fromName = SUITS[act.fromSeason]?.name ?? '';
-  const toName = activeSuit.name;
-  const bonusAmt = state.boons.includes('deep_roots') ? '+3' : '+2';
-
-  const drawCallout = (num, title, subtitle, x, y, w, h, accent, bg) => {
-    ctx.save();
-    roundRectPath(ctx, x + 2, y + 4, w, h, 10);
-    ctx.fillStyle = 'rgba(10, 4, 16, 0.55)';
-    ctx.fill();
-
-    roundRectPath(ctx, x, y, w, h, 10);
-    ctx.fillStyle = bg;
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = accent;
-    ctx.stroke();
-
-    const br = 13;
-    const bx = x + 19;
-    const by = y + h / 2;
-    ctx.beginPath();
-    ctx.arc(bx, by, br, 0, Math.PI * 2);
-    ctx.fillStyle = accent;
-    ctx.fill();
-
-    ctx.fillStyle = '#180d1f';
-    ctx.font = uiFont(900, 14);
+    ctx.translate(ix, iy);
+    ctx.rotate(midAngle + Math.PI / 2);
+    drawSuitGlyph(ctx, suit, 0, -5, 16, isActive ? '#ffffff' : meta.bright);
+    ctx.fillStyle = isActive ? '#ffffff' : PALETTE.cream;
+    ctx.font = 'bold 11px Georgia, serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(String(num), bx, by + 0.5);
-
-    ctx.fillStyle = accent;
-    ctx.font = uiFont(900, 11.5);
-    ctx.textAlign = 'left';
-    ctx.fillText(title, x + 39, y + 19);
-
-    ctx.fillStyle = PALETTE.textLight;
-    ctx.font = uiFont(700, 12);
-    ctx.fillText(subtitle, x + 39, y + 38, w - 46);
+    ctx.fillText(suit.toUpperCase(), 0, 19);
     ctx.restore();
-  };
+  }
 
-  const drawCurvedArrow = (x1, y1, cx1, cy1, x2, y2, color) => {
+  // Rim tick studs
+  for (let t = 0; t < 16; t++) {
+    const a = (t * Math.PI * 2) / 16;
+    ctx.fillStyle = t % 4 === 0 ? PALETTE.gold : '#6b4d82';
+    ctx.beginPath();
+    ctx.arc(Math.cos(a) * (r + 5.5), Math.sin(a) * (r + 5.5), t % 4 === 0 ? 3 : 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore(); // end wheel rotation
+
+  // Ghost hover preview arc when hovering a hand card that turns the wheel
+  if (hoverCard && hoverCard.suit !== activeSuit) {
+    const targetIdx = SUIT_INDEX[hoverCard.suit];
+    const currentIdx = SUIT_INDEX[activeSuit];
+    const relOffset = (targetIdx - currentIdx) * (Math.PI / 2);
+    const previewAngle = -Math.PI / 2 + relOffset;
+    const previewMeta = SUIT_META[hoverCard.suit];
     ctx.save();
+    ctx.translate(cx, cy);
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = previewMeta.bright;
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.quadraticCurveTo(cx1, cy1, x2, y2);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.6;
+    ctx.arc(0, 0, r + 17, -Math.PI / 2, previewAngle, relOffset < 0);
     ctx.stroke();
-
-    const angle = Math.atan2(y2 - cy1, x2 - cx1);
-    ctx.translate(x2, y2);
-    ctx.rotate(angle);
+    ctx.setLineDash([]);
+    ctx.fillStyle = previewMeta.bright;
     ctx.beginPath();
-    ctx.moveTo(3, 0);
-    ctx.lineTo(-8, -5.5);
-    ctx.lineTo(-8, 5.5);
-    ctx.closePath();
-    ctx.fillStyle = color;
+    ctx.arc(Math.cos(previewAngle) * (r + 17), Math.sin(previewAngle) * (r + 17), 5, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-  };
+  }
 
-  const s1x = 264;
-  const s1y = cy + 28;
-  const sW = 240;
-  const sH = 54;
-  drawCallout(
-    1,
-    'PLAY A SUIT',
-    `${card.name} (${toName})`,
-    s1x,
-    s1y,
-    sW,
-    sH,
-    PALETTE.borderGoldBright,
-    'rgba(43, 25, 56, 0.94)'
-  );
-
-  const s2x = 264;
-  const s2y = cy - 78;
-  drawCallout(
-    2,
-    'WHEEL TURNS',
-    fromName !== toName ? `${fromName} → ${toName} Active` : `${toName} Season Locked`,
-    s2x,
-    s2y,
-    sW,
-    sH,
-    activeSuit.color,
-    'rgba(36, 20, 48, 0.94)'
-  );
-
-  const s3x = 772;
-  const s3y = cy - 64;
-  const s3W = 244;
-  const s3H = 128;
-  ctx.save();
-  roundRectPath(ctx, s3x + 2, s3y + 4, s3W, s3H, 10);
-  ctx.fillStyle = 'rgba(10, 4, 16, 0.55)';
+  // Center Hub Medallion
+  ctx.beginPath();
+  ctx.arc(cx, cy, 31, 0, Math.PI * 2);
+  ctx.fillStyle = '#1b1123';
   ctx.fill();
-
-  roundRectPath(ctx, s3x, s3y, s3W, s3H, 10);
-  ctx.fillStyle = 'rgba(26, 17, 36, 0.95)';
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = PALETTE.upGreenBright;
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = PALETTE.borderGold;
   ctx.stroke();
 
-  ctx.beginPath();
-  ctx.arc(s3x + 19, s3y + 24, 13, 0, Math.PI * 2);
-  ctx.fillStyle = PALETTE.upGreenBright;
-  ctx.fill();
-  ctx.fillStyle = '#14261f';
-  ctx.font = uiFont(900, 14);
+  drawSuitGlyph(ctx, activeSuit, cx, cy - 8, 11, activeMeta.bright);
+  ctx.fillStyle = PALETTE.cream;
+  ctx.font = 'bold 10px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('3', s3x + 19, s3y + 24.5);
+  ctx.fillText(activeSuit.toUpperCase(), cx, cy + 12);
 
-  ctx.fillStyle = PALETTE.upGreenBright;
-  ctx.font = uiFont(900, 12);
-  ctx.textAlign = 'left';
-  ctx.fillText('EVERY CARD REPRICES', s3x + 39, s3y + 24);
-
-  roundRectPath(ctx, s3x + 12, s3y + 46, s3W - 24, 32, 7);
-  ctx.fillStyle = PALETTE.upGreenBg;
+  // TOP (12 o'clock) Active Pointer + Green "+2 ▲" Banner
+  const pulse = state.repriceFlashTimer > 0 ? 1 + Math.sin(timeSec * 14) * 0.05 : 1;
+  ctx.save();
+  ctx.translate(cx, cy - r - 12);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = PALETTE.green;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, 14);
+  ctx.lineTo(-12, -4);
+  ctx.lineTo(12, -4);
+  ctx.closePath();
   ctx.fill();
-  ctx.strokeStyle = PALETTE.upGreen;
-  ctx.lineWidth = 1.2;
   ctx.stroke();
-  drawSuitEmblem(ctx, activeSuit.id, s3x + 28, s3y + 62, 10);
-  ctx.fillStyle = PALETTE.upGreenBright;
-  ctx.font = uiFont(800, 12.5);
-  ctx.textAlign = 'left';
-  ctx.fillText(`${toName}: ${bonusAmt} ▲`, s3x + 44, s3y + 62);
-  ctx.fillStyle = PALETTE.textSoft;
-  ctx.font = uiFont(700, 11);
-  ctx.textAlign = 'right';
-  ctx.fillText(`${act.boostedCount} cards`, s3x + s3W - 20, s3y + 62);
 
-  roundRectPath(ctx, s3x + 12, s3y + 84, s3W - 24, 32, 7);
-  ctx.fillStyle = PALETTE.downRedBg;
+  roundRectPath(ctx, -64, -29, 128, 24, 12);
+  ctx.fillStyle = '#113c24';
   ctx.fill();
-  ctx.strokeStyle = PALETTE.downRed;
-  ctx.lineWidth = 1.2;
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = PALETTE.greenBright;
   ctx.stroke();
-  drawSuitEmblem(ctx, oppSuit.id, s3x + 28, s3y + 100, 10);
-  ctx.fillStyle = PALETTE.downRedBright;
-  ctx.font = uiFont(800, 12.5);
-  ctx.textAlign = 'left';
-  ctx.fillText(`${oppSuit.name}: −1 ▼`, s3x + 44, s3y + 100);
-  ctx.fillStyle = PALETTE.textSoft;
-  ctx.font = uiFont(700, 11);
-  ctx.textAlign = 'right';
-  ctx.fillText(`${act.cutCount} cards`, s3x + s3W - 20, s3y + 100);
+  ctx.fillStyle = PALETTE.greenBright;
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`${activeSuit.toUpperCase()}  +2 ▲`, 0, -17);
   ctx.restore();
 
-  drawCurvedArrow(
-    s1x + sW * 0.5,
-    s1y - 2,
-    s1x + sW * 0.42,
-    cy,
-    s2x + sW * 0.5,
-    s2y + sH + 4,
-    PALETTE.borderGoldBright
-  );
+  // BOTTOM (6 o'clock) Opposite Pointer + Red "-1 ▼" Banner
+  ctx.save();
+  ctx.translate(cx, cy + r + 12);
+  ctx.fillStyle = PALETTE.red;
+  ctx.strokeStyle = '#ffd0d5';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, -12);
+  ctx.lineTo(-10, 4);
+  ctx.lineTo(10, 4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
 
-  drawCurvedArrow(
-    s2x + sW + 2,
-    s2y + sH / 2,
-    cx - R - 18,
-    s2y + sH / 2 - 4,
-    cx - R - 8,
-    cy - 28,
-    activeSuit.color
-  );
+  roundRectPath(ctx, -64, 5, 128, 23, 11);
+  ctx.fillStyle = '#4a1520';
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = PALETTE.redBright;
+  ctx.stroke();
+  ctx.fillStyle = PALETTE.redBright;
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`${oppositeSuit.toUpperCase()}  −1 ▼`, 0, 17);
+  ctx.restore();
 
-  drawCurvedArrow(
-    cx + R + 10,
-    cy,
-    cx + R + 24,
-    cy - 4,
-    s3x - 4,
-    cy,
-    PALETTE.upGreenBright
-  );
-
-  if (act.actor === 'player' && typeof act.slotIndex === 'number') {
-    const slotX = 403 + act.slotIndex * (108 + 14) + 54;
-    drawCurvedArrow(
-      slotX,
-      449,
-      545,
-      443,
-      s1x + sW + 3,
-      s1y + sH - 12,
-      PALETTE.borderGoldBright
-    );
-  }
+  ctx.restore();
 }

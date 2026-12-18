@@ -1,516 +1,457 @@
-// Procedural Canvas 2D renderer for Orchard Cards, Suit Icons, and Repricing Badges.
+/**
+ * Procedural Canvas 2D rendering for Hand Cards, Orchard Row Cards,
+ * Reprice Badges (+2 ▲ / -1 ▼), Strikethrough Old Numbers, and Unaffordable Labels.
+ */
 
-import { PALETTE, SUITS, EFFECTS } from './card-catalog.js';
+import { PALETTE, SUIT_META } from './card-catalog.js';
+import { getCardEffectiveValue, ROW_SLOTS } from './state.js';
+import { drawCardIcon, drawSapDrop, drawSuitGlyph, roundRectPath } from './render-icons.js';
 
-export const uiFont = (weight, size, serif = false) =>
-  `${weight} ${size}px ${serif ? 'Georgia, serif' : 'system-ui, -apple-system, sans-serif'}`;
+export const KEEPER_ROW_LAYOUT = { x: 286, y: 80, cardW: 164, cardH: 88, gap: 14 };
+export const PLAYER_ROW_LAYOUT = { x: 286, y: 460, cardW: 164, cardH: 88, gap: 14 };
+export const HAND_CARD_SIZE = { w: 164, h: 204, gap: 12 };
 
-export function roundRectPath(ctx, x, y, w, h, r) {
-  const rad = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
-}
-
-export function drawSuitEmblem(ctx, suitId, cx, cy, r, variant = '') {
-  const suit = SUITS[suitId] || SUITS.bloom;
+export function drawRepriceValueCluster(ctx, x, y, base, delta, finalValue, compact = false) {
   ctx.save();
-  ctx.translate(cx, cy);
+  // Reprice delta pill (+2 ▲ or -1 ▼)
+  if (delta !== 0) {
+    const isUp = delta > 0;
+    const pillW = compact ? 42 : 48;
+    const pillH = compact ? 18 : 20;
+    const pillX = x - pillW - (compact ? 26 : 32);
+    const pillY = y - (compact ? 9 : 10);
 
-  if (suitId === 'bloom') {
-    const petals = variant === 'magnolia' ? 6 : variant === 'sprout' ? 3 : 5;
-    for (let i = 0; i < petals; i++) {
-      const a = (i * Math.PI * 2) / petals - Math.PI / 2;
-      ctx.save();
-      ctx.rotate(a);
-      ctx.beginPath();
-      ctx.ellipse(0, -r * 0.48, r * 0.32, r * 0.46, 0, 0, Math.PI * 2);
-      ctx.fillStyle = i % 2 === 0 ? suit.color : '#f57da6';
-      ctx.fill();
-      ctx.lineWidth = Math.max(1, r * 0.06);
-      ctx.strokeStyle = suit.dark;
-      ctx.stroke();
-      ctx.restore();
-    }
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.25, 0, Math.PI * 2);
-    ctx.fillStyle = PALETTE.appleGold;
+    roundRectPath(ctx, pillX, pillY, pillW, pillH, 9);
+    ctx.fillStyle = isUp ? '#115831' : '#701826';
     ctx.fill();
-    ctx.strokeStyle = suit.dark;
-    ctx.lineWidth = Math.max(1, r * 0.07);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = isUp ? PALETTE.greenBright : PALETTE.redBright;
     ctx.stroke();
 
-    if (variant === 'briar' || variant === 'coronet' || variant === 'scion') {
-      ctx.fillStyle = '#3b9b6a';
-      ctx.beginPath();
-      ctx.ellipse(-r * 0.62, r * 0.56, r * 0.28, r * 0.14, -0.5, 0, Math.PI * 2);
-      ctx.ellipse(r * 0.62, r * 0.56, r * 0.28, r * 0.14, 0.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (suitId === 'sun') {
-    const rays = variant === 'pippin' || variant === 'sundial' ? 12 : 8;
-    ctx.strokeStyle = suit.dark;
-    ctx.fillStyle = suit.color;
-    for (let i = 0; i < rays; i++) {
-      const a = (i * Math.PI * 2) / rays;
-      ctx.save();
-      ctx.rotate(a);
-      ctx.beginPath();
-      ctx.moveTo(-r * 0.13, -r * 0.56);
-      ctx.lineTo(0, -r * 0.96);
-      ctx.lineTo(r * 0.13, -r * 0.56);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.54, 0, Math.PI * 2);
-    const g = ctx.createRadialGradient(-r * 0.15, -r * 0.15, r * 0.08, 0, 0, r * 0.56);
-    g.addColorStop(0, '#fff3c4');
-    g.addColorStop(0.55, suit.color);
-    g.addColorStop(1, suit.dark);
-    ctx.fillStyle = g;
-    ctx.fill();
-    ctx.lineWidth = Math.max(1, r * 0.07);
-    ctx.strokeStyle = suit.dark;
-    ctx.stroke();
-
-    if (variant === 'pear' || variant === 'peach' || variant === 'fig' || variant === 'apricot') {
-      ctx.beginPath();
-      ctx.arc(0, r * 0.06, r * 0.22, 0, Math.PI * 2);
-      ctx.fillStyle = '#fff3c4';
-      ctx.globalAlpha = 0.45;
-      ctx.fill();
-      ctx.globalAlpha = 1;
-    }
-  } else if (suitId === 'rain') {
-    ctx.beginPath();
-    ctx.moveTo(0, -r * 0.9);
-    ctx.bezierCurveTo(r * 0.68, -r * 0.15, r * 0.72, r * 0.75, 0, r * 0.85);
-    ctx.bezierCurveTo(-r * 0.72, r * 0.75, -r * 0.68, -r * 0.15, 0, -r * 0.9);
-    ctx.closePath();
-    const g = ctx.createLinearGradient(-r * 0.4, -r * 0.6, r * 0.5, r * 0.8);
-    g.addColorStop(0, suit.light);
-    g.addColorStop(0.45, suit.color);
-    g.addColorStop(1, suit.dark);
-    ctx.fillStyle = g;
-    ctx.fill();
-    ctx.lineWidth = Math.max(1, r * 0.08);
-    ctx.strokeStyle = suit.dark;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.ellipse(-r * 0.2, r * 0.15, r * 0.11, r * 0.28, -0.25, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.fill();
-
-    if (variant === 'puddle' || variant === 'cistern' || variant === 'elder' || variant === 'weir') {
-      ctx.beginPath();
-      ctx.ellipse(0, r * 0.84, r * 0.65, r * 0.16, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = suit.color;
-      ctx.lineWidth = Math.max(1, r * 0.06);
-      ctx.stroke();
-    }
-  } else if (suitId === 'frost') {
-    ctx.strokeStyle = suit.dark;
-    ctx.lineWidth = Math.max(1.5, r * 0.11);
-    ctx.lineCap = 'round';
-    for (let i = 0; i < 6; i++) {
-      const a = (i * Math.PI) / 3 - Math.PI / 2;
-      ctx.save();
-      ctx.rotate(a);
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(0, -r * 0.86);
-      ctx.moveTo(0, -r * 0.45);
-      ctx.lineTo(-r * 0.24, -r * 0.66);
-      ctx.moveTo(0, -r * 0.45);
-      ctx.lineTo(r * 0.24, -r * 0.66);
-      ctx.stroke();
-
-      ctx.strokeStyle = suit.light;
-      ctx.lineWidth = Math.max(1, r * 0.06);
-      ctx.stroke();
-      ctx.strokeStyle = suit.dark;
-      ctx.lineWidth = Math.max(1.5, r * 0.11);
-      ctx.restore();
-    }
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.22, 0, Math.PI * 2);
-    ctx.fillStyle = suit.color;
-    ctx.fill();
-    ctx.strokeStyle = suit.dark;
-    ctx.lineWidth = Math.max(1, r * 0.06);
-    ctx.stroke();
-
-    if (variant === 'holly') {
-      ctx.fillStyle = '#e0425d';
-      ctx.beginPath();
-      ctx.arc(-r * 0.12, r * 0.08, r * 0.13, 0, Math.PI * 2);
-      ctx.arc(r * 0.12, r * 0.08, r * 0.13, 0, Math.PI * 2);
-      ctx.arc(0, -r * 0.1, r * 0.13, 0, Math.PI * 2);
-      ctx.fill();
-    }
+    ctx.fillStyle = isUp ? PALETTE.greenBright : PALETTE.redBright;
+    ctx.font = `bold ${compact ? 10 : 11}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(isUp ? `+${delta} ▲` : `${delta} ▼`, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
   }
 
-  ctx.restore();
-}
+  // Value pill background
+  const boxW = compact ? 46 : 54;
+  const boxH = compact ? 24 : 28;
+  const boxX = x - boxW / 2;
+  const boxY = y - boxH / 2;
 
-export function drawGoldenApple(ctx, cx, cy, r, earned = true) {
-  ctx.save();
-  ctx.translate(cx, cy);
-
-  if (earned) {
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 1.28, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(245, 190, 65, 0.22)';
-    ctx.fill();
-  }
-
-  ctx.beginPath();
-  ctx.moveTo(0, -r * 0.55);
-  ctx.bezierCurveTo(r * 0.72, -r * 0.85, r * 1.05, r * 0.15, r * 0.48, r * 0.78);
-  ctx.bezierCurveTo(r * 0.18, r * 0.98, 0, r * 0.8, 0, r * 0.74);
-  ctx.bezierCurveTo(0, r * 0.8, -r * 0.18, r * 0.98, -r * 0.48, r * 0.78);
-  ctx.bezierCurveTo(-r * 1.05, r * 0.15, -r * 0.72, -r * 0.85, 0, -r * 0.55);
-  ctx.closePath();
-
-  if (earned) {
-    const g = ctx.createRadialGradient(-r * 0.25, -r * 0.2, r * 0.1, 0, 0, r);
-    g.addColorStop(0, PALETTE.appleShine);
-    g.addColorStop(0.5, PALETTE.appleGold);
-    g.addColorStop(1, '#b57416');
-    ctx.fillStyle = g;
-    ctx.fill();
-    ctx.strokeStyle = '#734409';
-    ctx.lineWidth = Math.max(1.2, r * 0.11);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.ellipse(-r * 0.3, -r * 0.12, r * 0.14, r * 0.28, -0.35, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255,255,255,0.65)';
-    ctx.fill();
-  } else {
-    ctx.fillStyle = 'rgba(255, 240, 220, 0.08)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(216, 166, 75, 0.42)';
-    ctx.lineWidth = Math.max(1.2, r * 0.1);
-    ctx.stroke();
-  }
-
-  ctx.beginPath();
-  ctx.moveTo(0, -r * 0.52);
-  ctx.quadraticCurveTo(r * 0.08, -r * 0.92, r * 0.2, -r * 0.98);
-  ctx.strokeStyle = earned ? '#5c3818' : 'rgba(216,166,75,0.45)';
-  ctx.lineWidth = Math.max(1.2, r * 0.12);
-  ctx.stroke();
-
-  if (earned) {
-    ctx.beginPath();
-    ctx.ellipse(r * 0.36, -r * 0.76, r * 0.28, r * 0.13, -0.45, 0, Math.PI * 2);
-    ctx.fillStyle = '#47b875';
-    ctx.fill();
-  }
-
-  ctx.restore();
-}
-
-export function drawOrchardCard(ctx, card, rect, opts = {}) {
-  const {
-    compact = false,
-    playable = true,
-    hovered = false,
-    selected = false,
-    hotkey = null,
-    highlightTag = null,
-    dimmed = false,
-    owner = 'player',
-  } = opts;
-
-  const { x, y, w, h } = rect;
-  const suit = SUITS[card.suit] || SUITS.bloom;
-  const delta = card.seasonDelta || 0;
-  const baseShown = card.effectiveBase ?? card.baseValue;
-  const currVal = card.currentValue ?? card.baseValue;
-  const repriced = currVal !== baseShown || delta !== 0;
-
-  ctx.save();
-
-  const liftY = hovered ? -10 : 0;
-  ctx.translate(x, y + liftY);
-
-  ctx.save();
-  roundRectPath(ctx, 2, hovered ? 12 : 5, w, h, 11);
-  ctx.fillStyle = hovered ? 'rgba(6, 2, 12, 0.56)' : 'rgba(6, 2, 12, 0.42)';
+  roundRectPath(ctx, boxX, boxY, boxW, boxH, 7);
+  ctx.fillStyle =
+    delta > 0 ? '#dff7e9' : delta < 0 ? '#fde4e7' : PALETTE.creamWarm;
   ctx.fill();
-  ctx.restore();
-
-  if (hovered || highlightTag || (card.repricePulse && card.repricePulse > 0.05)) {
-    ctx.save();
-    roundRectPath(ctx, -3, -3, w + 6, h + 6, 13);
-    if (highlightTag === '1') {
-      ctx.strokeStyle = PALETTE.borderGoldBright;
-      ctx.lineWidth = 3.5;
-    } else if (delta > 0) {
-      ctx.strokeStyle = PALETTE.upGreenBright;
-      ctx.lineWidth = hovered ? 3 : 2.5;
-    } else if (delta < 0) {
-      ctx.strokeStyle = PALETTE.downRedBright;
-      ctx.lineWidth = hovered ? 3 : 2.5;
-    } else {
-      ctx.strokeStyle = PALETTE.borderGoldBright;
-      ctx.lineWidth = 2.5;
-    }
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  roundRectPath(ctx, 0, 0, w, h, 10);
-  const bodyGrad = ctx.createLinearGradient(0, 0, 0, h);
-  bodyGrad.addColorStop(0, PALETTE.creamPaper);
-  bodyGrad.addColorStop(1, PALETTE.creamCardShade);
-  ctx.fillStyle = bodyGrad;
-  ctx.fill();
-
-  ctx.lineWidth = delta !== 0 ? 2.4 : 1.8;
+  ctx.lineWidth = 1.4;
   ctx.strokeStyle =
-    delta > 0
-      ? PALETTE.upGreen
-      : delta < 0
-      ? PALETTE.downRed
-      : playable
-      ? suit.color
-      : '#85758e';
+    delta > 0 ? PALETTE.green : delta < 0 ? PALETTE.red : '#b8a38b';
   ctx.stroke();
+
+  if (delta !== 0 || finalValue !== base) {
+    // Small crossed-out base number next to new repriced value
+    const oldStr = String(base);
+    ctx.font = `bold ${compact ? 10 : 11}px system-ui, sans-serif`;
+    const oldX = boxX + (compact ? 11 : 13);
+    const oldY = y + 1;
+    ctx.fillStyle = '#7b687e';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(oldStr, oldX, oldY);
+    const tw = ctx.measureText(oldStr).width;
+    ctx.strokeStyle = PALETTE.red;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(oldX - tw / 2 - 2, oldY);
+    ctx.lineTo(oldX + tw / 2 + 2, oldY);
+    ctx.stroke();
+
+    // New repriced value bold
+    ctx.fillStyle = delta > 0 ? PALETTE.greenInk : PALETTE.redInk;
+    ctx.font = `bold ${compact ? 15 : 18}px Georgia, serif`;
+    ctx.fillText(String(finalValue), boxX + boxW - (compact ? 13 : 15), y);
+  } else {
+    ctx.fillStyle = PALETTE.creamInk;
+    ctx.font = `bold ${compact ? 15 : 18}px Georgia, serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(finalValue), x, y);
+  }
+
+  ctx.restore();
+}
+
+export function drawOrchardCard(ctx, card, x, y, w, h, activeSeason, boons, ownerLabel) {
+  const meta = SUIT_META[card.suit];
+  const val = getCardEffectiveValue(card, activeSeason, boons);
 
   ctx.save();
-  roundRectPath(ctx, 1, 1, w - 2, h - 2, 9);
-  ctx.clip();
-
-  const headerH = compact ? 24 : 28;
-  const hdrGrad = ctx.createLinearGradient(0, 0, w, 0);
-  hdrGrad.addColorStop(0, suit.dark);
-  hdrGrad.addColorStop(0.55, suit.color);
-  hdrGrad.addColorStop(1, suit.dark);
-  ctx.fillStyle = hdrGrad;
-  ctx.fillRect(0, 0, w, headerH);
-
-  ctx.fillStyle = 'rgba(42, 23, 52, 0.06)';
-  ctx.fillRect(0, h - (compact ? 26 : 36), w, compact ? 26 : 36);
-  ctx.restore();
-
-  const sapR = compact ? 10 : 12;
-  const sapX = sapR + 5;
-  const sapY = headerH / 2 + 1;
-  ctx.beginPath();
-  ctx.arc(sapX, sapY, sapR, 0, Math.PI * 2);
-  ctx.fillStyle = dimmed ? '#7a162a' : playable || owner === 'keeper' ? '#1c2b3a' : '#4a2330';
+  // Drop shadow
+  roundRectPath(ctx, x + 2, y + 3, w, h, 9);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
   ctx.fill();
-  ctx.lineWidth = dimmed ? 2 : 1.6;
-  ctx.strokeStyle = dimmed
-    ? PALETTE.downRedBright
-    : card.cost === 0
-    ? PALETTE.upGreenBright
-    : PALETTE.sapCyan;
+
+  // Cream card body
+  roundRectPath(ctx, x, y, w, h, 9);
+  ctx.fillStyle = PALETTE.cream;
+  ctx.fill();
+  ctx.lineWidth = val.delta > 0 ? 2.4 : 1.8;
+  ctx.strokeStyle = val.delta > 0 ? PALETTE.green : val.delta < 0 ? PALETTE.red : meta.accent;
   ctx.stroke();
 
-  ctx.fillStyle = dimmed ? '#ffd6de' : card.cost === 0 ? PALETTE.upGreenBright : '#ffffff';
-  ctx.font = uiFont(800, compact ? 11 : 13);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(String(card.cost), sapX, sapY + 0.5);
+  // Left suit stripe
+  roundRectPath(ctx, x + 1, y + 1, 7, h - 2, 4);
+  ctx.fillStyle = meta.accent;
+  ctx.fill();
 
-  ctx.fillStyle = '#ffffff';
-  ctx.font = uiFont(800, compact ? 10 : 11);
+  // Top row: Card Name + Cost badge
+  ctx.fillStyle = PALETTE.creamInk;
+  ctx.font = 'bold 11px Georgia, serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(suit.name.toUpperCase(), sapX + sapR + 6, headerH / 2 + 1);
+  ctx.fillText(card.name, x + 13, y + 14, w - 52);
 
-  if (delta !== 0) {
-    const pillW = compact ? 36 : 42;
-    const pillH = compact ? 18 : 20;
-    const pillX = w - pillW - 4;
-    const pillY = (headerH - pillH) / 2;
-    roundRectPath(ctx, pillX, pillY, pillW, pillH, 6);
-    ctx.fillStyle = delta > 0 ? PALETTE.upGreenBg : PALETTE.downRedBg;
-    ctx.fill();
-    ctx.lineWidth = 1.4;
-    ctx.strokeStyle = delta > 0 ? PALETTE.upGreenBright : PALETTE.downRedBright;
-    ctx.stroke();
-
-    ctx.fillStyle = delta > 0 ? PALETTE.upGreenBright : PALETTE.downRedBright;
-    ctx.font = uiFont(800, compact ? 10 : 11);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const signStr = delta > 0 ? `+${delta}▲` : `${delta}▼`;
-    ctx.fillText(signStr, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
-  }
-
-  const artY = compact ? headerH + 29 : headerH + 41;
-  const artR = compact ? 19 : 25;
-
-  ctx.beginPath();
-  ctx.arc(w / 2, artY, artR + 3, 0, Math.PI * 2);
-  ctx.fillStyle = suit.tint;
+  // Sap cost mini pill
+  roundRectPath(ctx, x + w - 34, y + 5, 28, 16, 8);
+  ctx.fillStyle = '#25172e';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(42, 27, 46, 0.14)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  drawSuitEmblem(ctx, card.suit, w / 2, artY, artR, card.art);
-
-  const nameY = compact ? headerH + 59 : headerH + 79;
-  ctx.fillStyle = PALETTE.inkDark;
-  ctx.font = uiFont(700, compact ? 10.5 : 12);
+  ctx.fillStyle = PALETTE.sap;
+  ctx.font = 'bold 10px system-ui, sans-serif';
   ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(card.name, w / 2, nameY, w - 10);
+  ctx.fillText(`${card.cost}S`, x + w - 20, y + 13.5);
 
-  const eff = EFFECTS[card.effect];
-  if (dimmed && !compact) {
-    const pillY = headerH + 97;
-    const pillW = Math.min(w - 14, 86);
-    const pillH = 18;
-    roundRectPath(ctx, (w - pillW) / 2, pillY - pillH / 2, pillW, pillH, 8);
-    ctx.fillStyle = PALETTE.downRedBg;
+  // Procedural Card Icon
+  drawCardIcon(ctx, card.icon, card.suit, x + 31, y + 48, 19);
+
+  // Suit + Effect tag
+  ctx.fillStyle = meta.ink;
+  ctx.font = 'bold 10px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(card.suit.toUpperCase(), x + 56, y + 36);
+
+  if (card.effect) {
+    roundRectPath(ctx, x + 55, y + 45, 56, 17, 5);
+    ctx.fillStyle = meta.tint;
     ctx.fill();
-    ctx.strokeStyle = PALETTE.downRed;
-    ctx.lineWidth = 1.3;
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffd6de';
-    ctx.font = uiFont(800, 9.5);
+    ctx.fillStyle = PALETTE.creamInk;
+    ctx.font = 'bold 9px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`NEED ${card.cost} SAP`, w / 2, pillY + 0.5);
-  } else if (eff && eff.id !== 'none' && !compact) {
-    const effY = headerH + 97;
-    const effW = Math.min(w - 16, 76);
-    const effH = 17;
-    roundRectPath(ctx, (w - effW) / 2, effY - effH / 2, effW, effH, 8);
-    ctx.fillStyle = 'rgba(42, 23, 52, 0.12)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(42, 23, 52, 0.28)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.fillStyle = '#3b2447';
-    ctx.font = uiFont(700, 10);
-    ctx.fillText(eff.label, w / 2, effY + 0.5);
-  } else if (eff && eff.id !== 'none' && compact) {
-    ctx.fillStyle = '#5c416b';
-    ctx.font = uiFont(700, 8.5);
-    ctx.textAlign = 'left';
-    ctx.fillText(eff.short, 7, h - 13);
-  }
-
-  const valBoxY = h - (compact ? 25 : 33);
-  const valCenterY = valBoxY + (compact ? 11 : 15);
-
-  if (repriced) {
-    const oldX = compact ? w * 0.44 : w * 0.34;
-    const newX = compact ? w * 0.76 : w * 0.68;
-
-    ctx.fillStyle = '#5a4666';
-    ctx.font = uiFont(800, compact ? 12.5 : 14);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const oldText = String(baseShown);
-    ctx.fillText(oldText, oldX, valCenterY);
-
-    ctx.strokeStyle = delta > 0 ? '#5a4666' : PALETTE.downRed;
-    ctx.lineWidth = 1.7;
-    ctx.beginPath();
-    ctx.moveTo(oldX - 7, valCenterY + 5);
-    ctx.lineTo(oldX + 7, valCenterY - 5);
-    ctx.stroke();
-
-    ctx.fillStyle = delta > 0 ? PALETTE.upGreen : PALETTE.downRed;
-    ctx.font = uiFont(700, compact ? 10 : 12);
-    ctx.fillText('→', (oldX + newX) / 2, valCenterY);
-
-    const pillR = compact ? 11 : 13;
-    ctx.beginPath();
-    ctx.arc(newX, valCenterY, pillR, 0, Math.PI * 2);
-    ctx.fillStyle = delta > 0 ? PALETTE.upGreen : PALETTE.downRed;
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = uiFont(900, compact ? 13 : 15);
-    ctx.fillText(String(currVal), newX, valCenterY + 0.5);
+    ctx.fillText(card.effect.label, x + 83, y + 54);
   } else {
-    const valX = compact ? w - 18 : w / 2;
-    const pillR = compact ? 11 : 13;
-    ctx.beginPath();
-    ctx.arc(valX, valCenterY, pillR, 0, Math.PI * 2);
-    ctx.fillStyle = PALETTE.inkDark;
-    ctx.fill();
-    ctx.strokeStyle = suit.color;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = PALETTE.creamPaper;
-    ctx.font = uiFont(800, compact ? 13 : 14);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(String(currVal), valX, valCenterY + 0.5);
+    ctx.fillStyle = PALETTE.mutedInk;
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('Pure Yield', x + 56, y + 54);
   }
 
-  if (hotkey !== null && !compact) {
-    const hkW = 20;
-    const hkH = 18;
-    roundRectPath(ctx, 6, h - hkH - 6, hkW, hkH, 5);
-    ctx.fillStyle = dimmed ? PALETTE.downRedBg : PALETTE.bgPlum;
-    ctx.fill();
-    ctx.strokeStyle = dimmed ? PALETTE.downRed : PALETTE.borderGold;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = dimmed ? '#ffd6de' : PALETTE.textLight;
-    ctx.font = uiFont(700, 10);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(String(hotkey), 6 + hkW / 2, h - hkH / 2 - 5.5);
-  }
+  // Reprice delta + value at bottom-right
+  drawRepriceValueCluster(
+    ctx,
+    x + w - 28,
+    y + h - 17,
+    val.base,
+    val.delta + val.prunerBonus,
+    val.finalValue,
+    true
+  );
+
+  // Subtle owner tag bottom-left
+  ctx.fillStyle = PALETTE.mutedInk;
+  ctx.font = '9px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(ownerLabel, x + 13, y + h - 11);
 
   ctx.restore();
 }
 
-export function drawEmptySlot(ctx, rect, slotNumber, isPlayer = true) {
-  const { x, y, w, h } = rect;
+export function drawEmptyOrchardSlot(ctx, x, y, w, h, slotIndex, isPlayer) {
   ctx.save();
-  roundRectPath(ctx, x, y, w, h, 10);
-  ctx.fillStyle = isPlayer ? 'rgba(49, 29, 62, 0.45)' : 'rgba(35, 20, 44, 0.42)';
+  roundRectPath(ctx, x, y, w, h, 9);
+  ctx.fillStyle = 'rgba(43, 27, 54, 0.48)';
   ctx.fill();
   ctx.setLineDash([5, 4]);
-  ctx.strokeStyle = isPlayer ? 'rgba(216, 166, 75, 0.36)' : 'rgba(180, 150, 200, 0.25)';
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = isPlayer ? 'rgba(215, 168, 79, 0.35)' : 'rgba(185, 166, 199, 0.24)';
   ctx.stroke();
   ctx.setLineDash([]);
 
-  ctx.strokeStyle = 'rgba(216, 166, 75, 0.1)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(x + 14, y + 18);
-  ctx.lineTo(x + w - 14, y + h - 18);
-  ctx.moveTo(x + w - 14, y + 18);
-  ctx.lineTo(x + 14, y + h - 18);
-  ctx.stroke();
-
-  ctx.fillStyle = 'rgba(203, 188, 214, 0.36)';
-  ctx.font = uiFont(700, 11);
+  ctx.fillStyle = 'rgba(246, 239, 226, 0.3)';
+  ctx.font = 'bold 11px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(`SLOT ${slotNumber}`, x + w / 2, y + h / 2);
+  ctx.fillText(`SLOT ${slotIndex + 1}`, x + w / 2, y + h / 2 - 7);
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.fillText(isPlayer ? 'Play a Suit' : 'Keeper Slot', x + w / 2, y + h / 2 + 10);
+  ctx.restore();
+}
+
+export function renderOrchardRows(ctx, state, activeSeasonOverride = null) {
+  const effectiveSeason = activeSeasonOverride || state.activeSeason;
+
+  // Keeper Row (Top of Center Arena)
+  for (let i = 0; i < ROW_SLOTS; i++) {
+    const x = KEEPER_ROW_LAYOUT.x + i * (KEEPER_ROW_LAYOUT.cardW + KEEPER_ROW_LAYOUT.gap);
+    const y = KEEPER_ROW_LAYOUT.y;
+    const card = state.keeper.row[i];
+    if (card) {
+      drawOrchardCard(
+        ctx,
+        card,
+        x,
+        y,
+        KEEPER_ROW_LAYOUT.cardW,
+        KEEPER_ROW_LAYOUT.cardH,
+        effectiveSeason,
+        state.keeper.boons,
+        `Slot ${i + 1}`
+      );
+    } else {
+      drawEmptyOrchardSlot(ctx, x, y, KEEPER_ROW_LAYOUT.cardW, KEEPER_ROW_LAYOUT.cardH, i, false);
+    }
+  }
+
+  // Player Row (Bottom of Center Arena)
+  for (let i = 0; i < ROW_SLOTS; i++) {
+    const x = PLAYER_ROW_LAYOUT.x + i * (PLAYER_ROW_LAYOUT.cardW + PLAYER_ROW_LAYOUT.gap);
+    const y = PLAYER_ROW_LAYOUT.y;
+    const card = state.player.row[i];
+    if (card) {
+      drawOrchardCard(
+        ctx,
+        card,
+        x,
+        y,
+        PLAYER_ROW_LAYOUT.cardW,
+        PLAYER_ROW_LAYOUT.cardH,
+        effectiveSeason,
+        state.player.boons,
+        `Slot ${i + 1}`
+      );
+    } else {
+      drawEmptyOrchardSlot(ctx, x, y, PLAYER_ROW_LAYOUT.cardW, PLAYER_ROW_LAYOUT.cardH, i, true);
+    }
+  }
+}
+
+export function getHandCardRects(handLength) {
+  const count = Math.max(0, handLength);
+  const { w, h, gap } = HAND_CARD_SIZE;
+  const totalW = count * w + Math.max(0, count - 1) * gap;
+  const startX = Math.round((1280 - totalW) / 2);
+  const baseY = 574;
+  const rects = [];
+  for (let i = 0; i < count; i++) {
+    rects.push({ x: startX + i * (w + gap), y: baseY, w, h });
+  }
+  return rects;
+}
+
+export function renderPlayerHand(ctx, state, hoverHandIndex, registerHitbox) {
+  const hand = state.player.hand;
+  const rects = getHandCardRects(hand.length);
+  const previewSeason =
+    hoverHandIndex !== null && hand[hoverHandIndex]
+      ? hand[hoverHandIndex].suit
+      : state.activeSeason;
+  const rowFull = state.player.row.length >= ROW_SLOTS;
+
+  for (let i = 0; i < hand.length; i++) {
+    const card = hand[i];
+    const baseRect = rects[i];
+    const isHovered = hoverHandIndex === i && state.phase === 'PLAY';
+    const affordable = card.cost <= state.player.sap && !rowFull;
+    const lift = isHovered ? (affordable ? -12 : -4) : 0;
+    const x = baseRect.x;
+    const y = baseRect.y + lift;
+    const w = baseRect.w;
+    const h = baseRect.h;
+
+    if (state.phase === 'PLAY') {
+      registerHitbox({
+        id: `hand_${i}`,
+        type: 'hand_card',
+        index: i,
+        x,
+        y,
+        w,
+        h,
+      });
+    }
+
+    const meta = SUIT_META[card.suit];
+    const effective = getCardEffectiveValue(card, previewSeason, state.player.boons);
+    const totalDelta = effective.delta + effective.prunerBonus;
+
+    ctx.save();
+    // Card shadow
+    roundRectPath(ctx, x + 3, y + 5, w, h, 11);
+    ctx.fillStyle = isHovered ? 'rgba(0, 0, 0, 0.56)' : 'rgba(0, 0, 0, 0.36)';
+    ctx.fill();
+
+    // Cream card body (NEVER greyed out even when unaffordable!)
+    roundRectPath(ctx, x, y, w, h, 11);
+    ctx.fillStyle = PALETTE.cream;
+    ctx.fill();
+
+    // Border highlight
+    ctx.lineWidth = isHovered ? 3 : 2;
+    ctx.strokeStyle = !affordable
+      ? PALETTE.red
+      : isHovered
+        ? PALETTE.gold
+        : meta.accent;
+    ctx.stroke();
+
+    // Top suit header band
+    roundRectPath(ctx, x + 2, y + 2, w - 4, 30, 9);
+    ctx.fillStyle = meta.accent;
+    ctx.fill();
+
+    // Hotkey badge [1-6]
+    roundRectPath(ctx, x + 7, y + 6, 20, 20, 5);
+    ctx.fillStyle = 'rgba(22, 14, 28, 0.85)';
+    ctx.fill();
+    ctx.fillStyle = PALETTE.cream;
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(i + 1), x + 17, y + 16.5);
+
+    // Suit label
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(card.suit.toUpperCase(), x + 33, y + 16.5);
+
+    // Sap Cost Badge (Red when unaffordable, Teal/Dark when affordable)
+    const costW = 46;
+    const costX = x + w - costW - 6;
+    roundRectPath(ctx, costX, y + 6, costW, 21, 10);
+    ctx.fillStyle = card.cost > state.player.sap ? '#94192a' : '#1b1123';
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = card.cost > state.player.sap ? PALETTE.redBright : PALETTE.sap;
+    ctx.stroke();
+    drawSapDrop(ctx, costX + 11, y + 16.5, 5.5, true, card.cost > state.player.sap);
+    ctx.fillStyle = card.cost > state.player.sap ? '#ffd9de' : PALETTE.cream;
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(String(card.cost), costX + 22, y + 17);
+
+    // Card Name
+    ctx.fillStyle = PALETTE.creamInk;
+    ctx.font = 'bold 13px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(card.name, x + w / 2, y + 46, w - 14);
+
+    // Procedural Art Illustration Medallion
+    drawCardIcon(ctx, card.icon, card.suit, x + w / 2, y + 95, 32);
+
+    // Unaffordable clear label (NEED X SAP) OR Effect Pill
+    if (card.cost > state.player.sap) {
+      roundRectPath(ctx, x + 14, y + 133, w - 28, 22, 6);
+      ctx.fillStyle = '#9e192b';
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = PALETTE.redBright;
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`NEED ${card.cost} SAP`, x + w / 2, y + 144.5);
+    } else if (card.effect) {
+      roundRectPath(ctx, x + 20, y + 133, w - 40, 22, 6);
+      ctx.fillStyle = meta.tint;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = meta.accent;
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.creamInk;
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(card.effect.label, x + w / 2, y + 144.5);
+    } else {
+      ctx.fillStyle = PALETTE.mutedInk;
+      ctx.font = 'italic 11px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Pure Harvest', x + w / 2, y + 144);
+    }
+
+    // Divider line
+    ctx.strokeStyle = 'rgba(35, 23, 43, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 12, y + 162);
+    ctx.lineTo(x + w - 12, y + 162);
+    ctx.stroke();
+
+    // Bottom left: Suit icon + Wheel shift indicator
+    drawSuitGlyph(ctx, card.suit, x + 22, y + 182, 8, meta.accent);
+    ctx.fillStyle = PALETTE.mutedInk;
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    // The reprice cluster at bottom-right needs the room when a delta applies;
+    // the HOLD/TURNS label only fits beside it when the value is unchanged.
+    if (totalDelta === 0) {
+      ctx.fillText(card.suit !== state.activeSeason ? 'TURNS' : 'HOLD', x + 34, y + 182.5);
+    }
+
+    // Bottom right: Reprice badge + Strikethrough old value + Final value
+    drawRepriceValueCluster(
+      ctx,
+      x + w - 34,
+      y + 182,
+      effective.base,
+      totalDelta,
+      effective.finalValue,
+      false
+    );
+
+    ctx.restore();
+  }
+}
+
+export function renderKeeperIntentCard(ctx, card, x, y, w, h) {
+  const meta = SUIT_META[card.suit];
+  ctx.save();
+  roundRectPath(ctx, x, y, w, h, 8);
+  ctx.fillStyle = PALETTE.cream;
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = meta.accent;
+  ctx.stroke();
+
+  roundRectPath(ctx, x + 1, y + 1, 6, h - 2, 3);
+  ctx.fillStyle = meta.accent;
+  ctx.fill();
+
+  drawCardIcon(ctx, card.icon, card.suit, x + 32, y + h / 2, 18);
+
+  ctx.fillStyle = PALETTE.creamInk;
+  ctx.font = 'bold 12px Georgia, serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(card.name, x + 58, y + 18, w - 98);
+
+  ctx.fillStyle = meta.ink;
+  ctx.font = 'bold 10px system-ui, sans-serif';
+  ctx.fillText(
+    `${card.suit.toUpperCase()}  ·  BASE ${card.base}${card.effect ? `  ·  ${card.effect.label}` : ''}`,
+    x + 58,
+    y + 38,
+    w - 64
+  );
+
+  // Cost pill
+  roundRectPath(ctx, x + w - 36, y + 8, 28, 17, 8);
+  ctx.fillStyle = '#24172d';
+  ctx.fill();
+  ctx.fillStyle = PALETTE.sap;
+  ctx.font = 'bold 10px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${card.cost}S`, x + w - 22, y + 16.5);
+
   ctx.restore();
 }

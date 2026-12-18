@@ -1,87 +1,82 @@
-// Deterministic PRNG (Mulberry32) and seeded helpers.
+/**
+ * Deterministic seeded PRNG (Mulberry32) for Seasonwheel Orchard.
+ * Zero Math.random or Date.now usage.
+ */
 
-export function normalizeSeed(raw) {
+export function parseSeed(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     const n = Math.trunc(raw) >>> 0;
     return n === 0 ? 1 : n;
   }
-  if (typeof raw === 'string' && raw.trim().length > 0) {
+  if (typeof raw === 'string' && raw.trim() !== '') {
     const trimmed = raw.trim();
-    if (/^-?\d+$/.test(trimmed)) {
-      const parsed = Number.parseInt(trimmed, 10) >>> 0;
-      return parsed === 0 ? 1 : parsed;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      const n = Math.trunc(parsed) >>> 0;
+      return n === 0 ? 1 : n;
     }
-    let h = 2166136261 >>> 0;
+    // Hash non-numeric seed strings deterministically via FNV-1a
+    let hash = 2166136261;
     for (let i = 0; i < trimmed.length; i++) {
-      h ^= trimmed.charCodeAt(i);
-      h = Math.imul(h, 16777619) >>> 0;
+      hash ^= trimmed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
     }
-    return h === 0 ? 1 : h;
+    return (hash >>> 0) || 1;
   }
   return 1;
 }
 
-export class SeededRNG {
-  constructor(seed = 1) {
-    this.initialSeed = normalizeSeed(seed);
-    this.state = this.initialSeed >>> 0;
-    this.calls = 0;
+export function createRng(seedValue) {
+  let state = parseSeed(seedValue);
+
+  function nextUint32() {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
   }
 
-  next() {
-    this.calls += 1;
-    let t = (this.state = (this.state + 0x6d2b79f5) >>> 0);
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  function next() {
+    return nextUint32() / 4294967296;
   }
 
-  int(min, max) {
-    if (max <= min) return min;
-    return min + Math.floor(this.next() * (max - min + 1));
+  function int(minInclusive, maxInclusive) {
+    if (maxInclusive <= minInclusive) return minInclusive;
+    const span = maxInclusive - minInclusive + 1;
+    return minInclusive + (nextUint32() % span);
   }
 
-  range(min, max) {
-    return min + this.next() * (max - min);
+  function pick(items) {
+    if (!items || items.length === 0) return undefined;
+    return items[nextUint32() % items.length];
   }
 
-  shuffle(list) {
-    const out = list.slice();
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = Math.floor(this.next() * (i + 1));
-      const tmp = out[i];
-      out[i] = out[j];
-      out[j] = tmp;
+  function shuffle(items) {
+    const copy = items.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = nextUint32() % (i + 1);
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
     }
-    return out;
-  }
-
-  pick(list) {
-    if (list.length === 0) return undefined;
-    return list[Math.floor(this.next() * list.length)];
-  }
-
-  sample(list, k) {
-    if (k <= 0 || list.length === 0) return [];
-    const shuffled = this.shuffle(list);
-    return shuffled.slice(0, Math.min(k, shuffled.length));
-  }
-
-  clone() {
-    const copy = new SeededRNG(this.initialSeed);
-    copy.state = this.state;
-    copy.calls = this.calls;
     return copy;
   }
 
-  signature() {
-    return `${this.initialSeed}:${this.state >>> 0}:${this.calls}`;
+  function fork(salt = 0) {
+    const mixed = (state ^ Math.imul((salt >>> 0) + 1, 0x9e3779b1)) >>> 0;
+    return createRng(mixed || 1);
   }
-}
 
-export function hash2D(a, b) {
-  let h = Math.imul((a | 0) ^ 0x9e3779b1, 0x85ebca77);
-  h = Math.imul(h ^ ((b | 0) + 0xc2b2ae3d), 0x27d4eb2f);
-  h ^= h >>> 15;
-  return (h >>> 0) / 4294967296;
+  function getState() {
+    return state;
+  }
+
+  return {
+    next,
+    int,
+    pick,
+    shuffle,
+    fork,
+    getState,
+  };
 }
